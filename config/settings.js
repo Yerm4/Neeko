@@ -6,7 +6,8 @@
     '120363434038522931@g.us'],
     gruposPermitidos: ['120363343384113982@g.us',
     "120363411276717243@g.us",
-    "120363434038522931@g.us"],
+    "120363434038522931@g.us",
+    "120363412660991921@g.us"],
     permitirChatsPrivados: true,
     gelbooru: {
         apiKey: process.env.GELBOORU_API_KEY || '',

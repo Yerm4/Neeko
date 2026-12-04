@@ -15,7 +15,8 @@ const DEFAULT_CONFIG = {
 
 const MENSAJE_LLEGADA_NEEKO =
     `¡Holaa! *${SETTINGS.botName}* acaba de llegar a *{grupo}*~ \n` +
-    `¡Qué buen sho'ma se siente por aquí! Pueden escribir *!help* para ver todo lo que sé hacer.`;
+`¡Qué buen sho'ma se siente por aquí!
+Pueden escribir *!help* para ver todo lo que sé hacer.`;
 
 const DEFAULT_WELCOME_TEXT =
     `¡Hola {usuario}! Bienvenido/a a *{grupo}* \n` +
