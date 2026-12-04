@@ -241,7 +241,7 @@ export const testKickCmd = {
     }
 };
 
-export const testWelcomeCmd = {
+export const testLlegadaCmd = {
     name: 'test.llegada',
     triggers: ['!test.llegada', '!test.neeko'],
     cooldown: 3 * 1000,

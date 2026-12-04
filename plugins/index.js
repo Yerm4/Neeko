@@ -27,7 +27,7 @@ import {
     testWelcomeCmd,
     testGoodbyeCmd,
     testKickCmd,
-    testWelcomeCmd
+    testLlegadaCmd
 } from './group.js';
 
 import { randomCmd } from './random.js';
