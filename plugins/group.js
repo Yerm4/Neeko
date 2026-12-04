@@ -1,5 +1,10 @@
 import { safelyResponse } from '#core/response.js';
-import { getGroupConfig, updateGroupConfig } from '#core/groupEvents.js';
+import { getContextInfo } from '#core/helpers.js';
+import {
+    getGroupConfig,
+    updateGroupConfig,
+    enviarPruebaEventoGrupo
+} from '#core/groupEvents.js';
 
 const ACTIVAR_ARGS = new Set(['on', 'activar', '1', 'true', 'si', 'sí']);
 const DESACTIVAR_ARGS = new Set(['off', 'desactivar', '0', 'false', 'no']);
@@ -180,5 +185,71 @@ export const setKickCmd = {
         const cfg = updateGroupConfig(chatId, { kickText: nuevoTexto });
         const aviso = cfg.goodbye ? '' : '\n\n_(Recuerda activarlas con *!goodbye on* para que se envíen)_';
         await safelyResponse(sock, msg, `¡Mensaje de expulsión guardado! ${aviso}`, true);
+    }
+};
+
+function obtenerObjetivoPrueba(msg) {
+    const ctxInfo = getContextInfo(msg);
+    const mencionado = ctxInfo?.mentionedJid?.[0];
+    const citado = ctxInfo?.participant;
+    const ejecutor = msg.key?.participant || msg.participant;
+    return {
+        targetJid: mencionado || citado || ejecutor,
+        adminJid: ejecutor
+    };
+}
+
+export const testWelcomeCmd = {
+    name: 'test.welcome',
+    triggers: ['!test.welcome'],
+    cooldown: 3 * 1000,
+    onlyAdmin: true,
+    onlyGroup: true,
+
+    async execute(ctx) {
+        const { sock, msg, chatId } = ctx;
+        const { targetJid } = obtenerObjetivoPrueba(msg);
+        await enviarPruebaEventoGrupo(sock, chatId, 'welcome', { targetJid });
+    }
+};
+
+export const testGoodbyeCmd = {
+    name: 'test.goodbye',
+    triggers: ['!test.goodbye'],
+    cooldown: 3 * 1000,
+    onlyAdmin: true,
+    onlyGroup: true,
+
+    async execute(ctx) {
+        const { sock, msg, chatId } = ctx;
+        const { targetJid } = obtenerObjetivoPrueba(msg);
+        await enviarPruebaEventoGrupo(sock, chatId, 'goodbye', { targetJid });
+    }
+};
+
+export const testKickCmd = {
+    name: 'test.kick',
+    triggers: ['!test.kick'],
+    cooldown: 3 * 1000,
+    onlyAdmin: true,
+    onlyGroup: true,
+
+    async execute(ctx) {
+        const { sock, msg, chatId } = ctx;
+        const { targetJid, adminJid } = obtenerObjetivoPrueba(msg);
+        await enviarPruebaEventoGrupo(sock, chatId, 'kick', { targetJid, adminJid });
+    }
+};
+
+export const testWelcomeCmd = {
+    name: 'test.llegada',
+    triggers: ['!test.llegada', '!test.neeko'],
+    cooldown: 3 * 1000,
+    onlyAdmin: true,
+    onlyGroup: true,
+
+    async execute(ctx) {
+        const { sock, msg, chatId } = ctx;
+        await enviarPruebaEventoGrupo(sock, chatId, 'llegada');
     }
 };

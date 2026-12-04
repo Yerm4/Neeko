@@ -277,3 +277,56 @@ export function registrarEventosGrupo(sock, opciones = {}) {
         }
     });
 }
+
+export async function enviarPruebaEventoGrupo(sock, groupId, tipo, { targetJid, adminJid } = {}) {
+    const config = getGroupConfig(groupId);
+    const { subject, desc } = await obtenerInfoGrupo(sock, groupId);
+
+    if (tipo === 'llegada') {
+        const neekoTag = (sock.neekoJid || sock.user?.id || '').split('@')[0];
+        const textoLlegada = aplicarPlantilla(MENSAJE_LLEGADA_NEEKO, {
+            mencionesTexto: neekoTag ? `@${neekoTag}` : SETTINGS.botName,
+            subject,
+            desc
+        });
+
+        await sock.sendMessage(groupId, { text: textoLlegada });
+        return;
+    }
+
+    const objetivo = targetJid
+        ? jidNormalizedUser(targetJid)
+        : (sock.neekoJid || jidNormalizedUser(sock.user?.id));
+
+    if (!objetivo) return;
+
+    const mencionesTexto = `@${objetivo.split('@')[0]}`;
+    const adminNorm = adminJid ? jidNormalizedUser(adminJid) : null;
+    const adminTexto = adminNorm ? `@${adminNorm.split('@')[0]}` : '';
+
+    let plantilla = DEFAULT_WELCOME_TEXT;
+    if (tipo === 'goodbye') {
+        plantilla = config.goodbyeText || DEFAULT_GOODBYE_TEXT;
+    } else if (tipo === 'kick') {
+        plantilla = config.kickText || DEFAULT_KICK_TEXT;
+    } else {
+        plantilla = config.welcomeText || DEFAULT_WELCOME_TEXT;
+    }
+
+    const texto = aplicarPlantilla(plantilla, {
+        mencionesTexto,
+        subject,
+        desc,
+        adminTexto
+    });
+
+    const mentions =
+        tipo === 'kick' &&
+        adminNorm &&
+        adminNorm !== objetivo &&
+        /\{admin\}/i.test(plantilla)
+            ? [objetivo, adminNorm]
+            : [objetivo];
+
+    await sock.sendMessage(groupId, { text: texto, mentions });
+}

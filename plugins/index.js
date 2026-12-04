@@ -23,7 +23,11 @@ import {
     goodbyeCmd,
     setWelcomeCmd,
     setGoodbyeCmd,
-    setKickCmd
+    setKickCmd,
+    testWelcomeCmd,
+    testGoodbyeCmd,
+    testKickCmd,
+    testWelcomeCmd
 } from './group.js';
 
 import { randomCmd } from './random.js';
@@ -50,7 +54,11 @@ const listCmds = [
     goodbyeCmd,
     setWelcomeCmd,
     setGoodbyeCmd,
-    setKickCmd
+    setKickCmd,
+    testWelcomeCmd,
+    testGoodbyeCmd,
+    testKickCmd,
+    testLlegadaCmd
 ];
 
 const cmdMap = new Map();
