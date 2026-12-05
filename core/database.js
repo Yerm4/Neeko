@@ -1,8 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 
 const DATA_DIR = path.resolve('data');
+const STICKERS_DIR = path.join(DATA_DIR, 'stickers');
 const DB_PATH = path.join(DATA_DIR, 'neeko.db');
 
 let botDb = null;
@@ -10,6 +12,7 @@ let botDb = null;
 export function getBotDb() {
     if (!botDb) {
         fs.mkdirSync(DATA_DIR, { recursive: true });
+        fs.mkdirSync(STICKERS_DIR, { recursive: true });
         botDb = new DatabaseSync(DB_PATH);
 
         botDb.exec(`
@@ -25,6 +28,15 @@ export function getBotDb() {
                 welcome_text TEXT,
                 goodbye_text TEXT,
                 kick_text TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS stickers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                hash TEXT UNIQUE NOT NULL,
+                filename TEXT NOT NULL,
+                is_animated INTEGER NOT NULL DEFAULT 0,
+                created_by TEXT,
+                created_at INTEGER NOT NULL
             );
         `);
 
@@ -50,28 +62,10 @@ export function closeBotDb() {
     }
 }
 
-import fs from 'node:fs';
-import path from 'node:path';
-import crypto from 'node:crypto';
-
-const STICKERS_DIR = path.resolve('data', 'stickers');
-fs.mkdirSync(STICKERS_DIR, { recursive: true });
-
-// Dentro de la inicialización de tu db (db.exec):
-/*
-CREATE TABLE IF NOT EXISTS stickers (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    hash TEXT UNIQUE NOT NULL,
-    filename TEXT NOT NULL,
-    is_animated INTEGER DEFAULT 0,
-    created_by TEXT,
-    created_at INTEGER NOT NULL
-);
-*/
-
 export function guardarSticker(webpBuffer, { isAnimated = false, createdBy = null } = {}) {
     if (!Buffer.isBuffer(webpBuffer) || webpBuffer.length === 0) return null;
 
+    const db = getBotDb();
     const hash = crypto.createHash('sha256').update(webpBuffer).digest('hex');
     const filename = `${hash}.webp`;
     const filePath = path.join(STICKERS_DIR, filename);
@@ -97,6 +91,8 @@ export function guardarSticker(webpBuffer, { isAnimated = false, createdBy = nul
 }
 
 export function obtenerStickerAleatorio(excludeFilename = null) {
+    const db = getBotDb();
+
     const row = excludeFilename
         ? db.prepare(`
             SELECT id, filename, is_animated FROM stickers
@@ -129,6 +125,7 @@ export function obtenerStickerAleatorio(excludeFilename = null) {
 }
 
 export function contarStickers() {
+    const db = getBotDb();
     const row = db.prepare('SELECT COUNT(*) AS total FROM stickers').get();
     return row?.total ?? 0;
 }
