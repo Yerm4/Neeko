@@ -16,7 +16,6 @@ import {
 import { deleteCmd } from './delete.js';
 import { sayCmd } from './say.js';
 import { gelbooruCmd } from './gelbooru.js';
-import { stickerCmd } from './sticker.js';
 import { cacheCmd } from './cache.js';
 import { infoCmd, helpCmd } from './general.js';
 import { banCmd } from "./ban.js";
