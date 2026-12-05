@@ -15,7 +15,7 @@ import { resolveWaVersion, notifyVersionRejected } from '#core/waVersion.js';
 import { useSQLiteAuthState, closeAuthDb } from '#core/sqliteAuthState.js';
 import { processCmd } from '#plugins/index.js';
 import { registrarEventosGrupo } from '#core/groupEvents.js';
-import { closeBotDb } from '#core/database.js';
+import { getBotDb, closeBotDb } from '#core/database.js';
 
 try {
     process.loadEnvFile?.();
@@ -36,18 +36,101 @@ let isConnecting = false;
 let isSocketOpen = false;
 let reconnectTimer = null;
 let watchdogTimer = null;
+let dedupCleanupTimer = null;
 let lastActivityAt = Date.now();
 let reconnectAttempts = 0;
 let forceVersionRefresh = false;
 
 let connectedAtSec = 0;
-const MAX_AGE_SECONDS = 120;
+const MAX_AGE_SECONDS = 35;
 const STARTUP_GRACE_SEC = 2;
+const CLOCK_SKEW_TOLERANCE_SEC = 2;
 const BASE_RECONNECT_DELAY_MS = 5000;
 const MAX_RECONNECT_DELAY_MS = 60000;
 
+// ==========================================
+// DEDUPLICACIÓN ATÓMICA (RAM L1 + SQLITE L2)
+// ==========================================
 const processedMsgIds = new Set();
-const MAX_PROCESSED_IDS = 1000;
+const inFlightMsgIds = new Set();
+const MAX_PROCESSED_IDS_RAM = 2500;
+const PROCESSED_MSG_TTL_SEC = 7 * 24 * 3600; // Retener IDs 7 días en SQLite
+
+let stmtInsertProcessedMsg = null;
+let stmtCleanupProcessedMsg = null;
+
+function initMessageDedupStore() {
+    if (stmtInsertProcessedMsg) return;
+    const db = getBotDb();
+    db.exec(`
+        CREATE TABLE IF NOT EXISTS processed_messages (
+            msg_id TEXT PRIMARY KEY,
+            chat_id TEXT NOT NULL,
+            processed_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_processed_messages_at
+            ON processed_messages(processed_at);
+    `);
+
+    stmtInsertProcessedMsg = db.prepare(`
+        INSERT OR IGNORE INTO processed_messages (msg_id, chat_id, processed_at)
+        VALUES (?, ?, ?)
+    `);
+    stmtCleanupProcessedMsg = db.prepare(`
+        DELETE FROM processed_messages WHERE processed_at < ?
+    `);
+
+    cleanupOldProcessedMessages();
+    if (!dedupCleanupTimer) {
+        dedupCleanupTimer = setInterval(cleanupOldProcessedMessages, 6 * 60 * 60 * 1000);
+        dedupCleanupTimer.unref?.();
+    }
+}
+
+function cleanupOldProcessedMessages() {
+    try {
+        if (!stmtCleanupProcessedMsg) return;
+        const cutoff = Math.floor(Date.now() / 1000) - PROCESSED_MSG_TTL_SEC;
+        stmtCleanupProcessedMsg.run(cutoff);
+    } catch (err) {
+        errorOriginal('Error limpiando historial de mensajes procesados:', err);
+    }
+}
+
+function rememberIdInRam(msgId) {
+    processedMsgIds.add(msgId);
+    if (processedMsgIds.size > MAX_PROCESSED_IDS_RAM) {
+        const oldestId = processedMsgIds.values().next().value;
+        processedMsgIds.delete(oldestId);
+    }
+}
+
+/**
+ * Reclama de forma síncrona y atómica el procesamiento de un msgId.
+ * Devuelve true únicamente la primera vez que se ve el msgId en toda la vida del bot.
+ */
+function claimMessageForProcessing(msgId, chatId) {
+    if (!msgId) return false;
+    if (inFlightMsgIds.has(msgId) || processedMsgIds.has(msgId)) {
+        return false;
+    }
+
+    try {
+        initMessageDedupStore();
+        const nowSec = Math.floor(Date.now() / 1000);
+        const res = stmtInsertProcessedMsg.run(msgId, chatId || 'unknown', nowSec);
+        if (res.changes === 0) {
+            rememberIdInRam(msgId);
+            return false;
+        }
+    } catch (err) {
+        errorOriginal('Error verificando deduplicación SQLite:', err);
+    }
+
+    inFlightMsgIds.add(msgId);
+    rememberIdInRam(msgId);
+    return true;
+}
 
 // Caché acotada de mensajes enviados para responder a retry receipts (PR #2763 / digao#2)
 const sentMessageStore = new Map();
@@ -107,22 +190,13 @@ const RUIDO_SIGNAL = [
     'No matching sessions found for message',
     'No session found to decrypt message',
     'No session record',
-    'Session error:'
+    'Session error:',
+    'Closing stale open session',
+    'Closing open session in favor of incoming prekey bundle',
+    'Decrypted message with closed session'
 ];
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-const markMessageProcessed = (msgId) => {
-    if (!msgId) return false;
-    if (processedMsgIds.has(msgId)) return true;
-
-    processedMsgIds.add(msgId);
-    if (processedMsgIds.size > MAX_PROCESSED_IDS) {
-        const oldestId = processedMsgIds.values().next().value;
-        processedMsgIds.delete(oldestId);
-    }
-    return false;
-};
 
 const toUnixSeconds = (ts) => {
     if (!ts) return 0;
@@ -219,6 +293,7 @@ function startZombieWatchdog(sock) {
             }
         }
     }, 30_000);
+    watchdogTimer.unref?.();
 }
 
 async function startNeeko() {
@@ -227,6 +302,8 @@ async function startNeeko() {
     isSocketOpen = false;
 
     try {
+        initMessageDedupStore();
+
         let versionInfo = { version: null, source: 'baileys-default', isLatest: true };
 
         if (USAR_VERSION_CUSTOM) {
@@ -280,7 +357,7 @@ async function startNeeko() {
 
         globalSock = sock;
         sock.ev.on('creds.update', saveCreds);
-        
+
         registrarEventosGrupo(sock, {
             isActiveSocket: () => globalSock === sock && !isShuttingDown
         });
@@ -388,8 +465,12 @@ async function startNeeko() {
             if (type !== 'notify' || !Array.isArray(messages)) return;
 
             for (const msg of messages) {
+                const msgId = msg?.key?.id;
                 try {
-                    if (!msg) continue;
+                    if (!msg || !msgId) continue;
+
+                    // Ignorar notificaciones de sistema/grupo (stub messages)
+                    if (msg.messageStubType) continue;
 
                     const chatId = msg.key?.remoteJid;
                     if (!chatId || chatId === 'status@broadcast') continue;
@@ -406,19 +487,46 @@ async function startNeeko() {
                     const msgTimestamp = toUnixSeconds(msg.messageTimestamp);
                     const nowSec = Math.floor(Date.now() / 1000);
 
+                    // 1. Bloquear reentregas antiguas por antigüedad absoluta
                     if (!msgTimestamp || nowSec - msgTimestamp > MAX_AGE_SECONDS) {
                         if (DEBUG_DIAGNOSTICO) {
                             console.log(`[DIAG] Descartado por antigüedad (${nowSec - msgTimestamp}s) en ${chatId}`);
                         }
                         continue;
                     }
+
+                    // 2. Ventana de estabilización inmediata tras reconexión (drenaje offline_batch)
                     if (connectedAtSec && nowSec - connectedAtSec < STARTUP_GRACE_SEC) {
                         continue;
                     }
-                    if (connectedAtSec && msgTimestamp < connectedAtSec - 5) {
+
+                    // 3. Bloquear mensajes generados antes de que el socket terminara de reconectar
+                    if (connectedAtSec && msgTimestamp < connectedAtSec - CLOCK_SKEW_TOLERANCE_SEC) {
+                        if (DEBUG_DIAGNOSTICO) {
+                            console.log(`[DIAG] Descartado pre-reconexión (${connectedAtSec - msgTimestamp}s antes) en ${chatId}`);
+                        }
                         continue;
                     }
-                    if (msg.key?.fromMe && nowSec - msgTimestamp > 20) {
+
+                    // 4. Filtro estricto para eco de mensajes propios
+                    if (msg.key?.fromMe && nowSec - msgTimestamp > 15) {
+                        continue;
+                    }
+
+                    // 5. Desenvolver contenedores efímeros/viewOnce y descartar paquetes de protocolo
+                    const unwrapped =
+                        msg.message.ephemeralMessage?.message ||
+                        msg.message.viewOnceMessage?.message ||
+                        msg.message.viewOnceMessageV2?.message ||
+                        msg.message.viewOnceMessageV2Extension?.message ||
+                        msg.message;
+
+                    if (
+                        unwrapped.protocolMessage ||
+                        unwrapped.reactionMessage ||
+                        unwrapped.pollUpdateMessage ||
+                        unwrapped.keepInChatMessage
+                    ) {
                         continue;
                     }
 
@@ -427,7 +535,7 @@ async function startNeeko() {
                         continue;
                     }
 
-                    const contenido = extraerContenidoMensaje(msg.message);
+                    const contenido = extraerContenidoMensaje(unwrapped);
                     const rawText = (
                         contenido.conversation ||
                         contenido.extendedTextMessage?.text ||
@@ -440,7 +548,9 @@ async function startNeeko() {
                     const quotedMsgId = contextInfo?.stanzaId;
 
                     if (!text) continue;
-                    if (markMessageProcessed(msg.key?.id)) continue;
+
+                    // 6. Reclamo atómico (RAM + SQLite): impide reprocesar tras reconexión o renegociación Signal
+                    if (!claimMessageForProcessing(msgId, chatId)) continue;
 
                     const timeNow = Date.now();
                     console.log(`Mensaje en ${chatId}: ${rawText}`);
@@ -457,6 +567,8 @@ async function startNeeko() {
                     });
                 } catch (error) {
                     errorOriginal('Error procesando mensaje entrante:', error);
+                } finally {
+                    if (msgId) inFlightMsgIds.delete(msgId);
                 }
             }
         });
@@ -481,12 +593,14 @@ async function startNeeko() {
 async function shutdownNeeko() {
     if (isShuttingDown) {
         closeAuthDb();
+        closeBotDb();
         process.exit(0);
     }
 
     isShuttingDown = true;
     const forceExit = setTimeout(() => {
         closeAuthDb();
+        closeBotDb();
         process.exit(0);
     }, 2000);
 
@@ -497,6 +611,10 @@ async function shutdownNeeko() {
     if (watchdogTimer) {
         clearInterval(watchdogTimer);
         watchdogTimer = null;
+    }
+    if (dedupCleanupTimer) {
+        clearInterval(dedupCleanupTimer);
+        dedupCleanupTimer = null;
     }
 
     console.log(`\nApagando a ${SETTINGS.botName}...`);
@@ -525,8 +643,6 @@ async function shutdownNeeko() {
     isSocketOpen = false;
     closeAuthDb();
     closeBotDb();
-    clearTimeout(forceExit);
-    process.exit(0);
     clearTimeout(forceExit);
     process.exit(0);
 }

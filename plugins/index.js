@@ -31,7 +31,6 @@ import { neekoCmd } from "./neeko.js";
 import { randomStickerCmd } from "./rs.js"
 import { stickerCmd, debugStickerCmd } from './sticker.js';
 
-
 import { randomCmd } from './random.js';
 
 const listCmds = [
