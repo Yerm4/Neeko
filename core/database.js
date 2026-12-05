@@ -49,3 +49,86 @@ export function closeBotDb() {
         botDb = null;
     }
 }
+
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+
+const STICKERS_DIR = path.resolve('data', 'stickers');
+fs.mkdirSync(STICKERS_DIR, { recursive: true });
+
+// Dentro de la inicialización de tu db (db.exec):
+/*
+CREATE TABLE IF NOT EXISTS stickers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    hash TEXT UNIQUE NOT NULL,
+    filename TEXT NOT NULL,
+    is_animated INTEGER DEFAULT 0,
+    created_by TEXT,
+    created_at INTEGER NOT NULL
+);
+*/
+
+export function guardarSticker(webpBuffer, { isAnimated = false, createdBy = null } = {}) {
+    if (!Buffer.isBuffer(webpBuffer) || webpBuffer.length === 0) return null;
+
+    const hash = crypto.createHash('sha256').update(webpBuffer).digest('hex');
+    const filename = `${hash}.webp`;
+    const filePath = path.join(STICKERS_DIR, filename);
+
+    if (!fs.existsSync(filePath)) {
+        fs.writeFileSync(filePath, webpBuffer);
+    }
+
+    const stmt = db.prepare(`
+        INSERT OR IGNORE INTO stickers (hash, filename, is_animated, created_by, created_at)
+        VALUES (:hash, :filename, :isAnimated, :createdBy, :createdAt)
+    `);
+
+    stmt.run({
+        hash,
+        filename,
+        isAnimated: isAnimated ? 1 : 0,
+        createdBy,
+        createdAt: Math.floor(Date.now() / 1000)
+    });
+
+    return filename;
+}
+
+export function obtenerStickerAleatorio(excludeFilename = null) {
+    const row = excludeFilename
+        ? db.prepare(`
+            SELECT id, filename, is_animated FROM stickers
+            WHERE filename != :excludeFilename
+            ORDER BY RANDOM() LIMIT 1
+        `).get({ excludeFilename })
+        : db.prepare(`
+            SELECT id, filename, is_animated FROM stickers
+            ORDER BY RANDOM() LIMIT 1
+        `).get();
+
+    // Si solo hay 1 sticker en total y coincidió con excludeFilename, devolver ese mismo
+    const elegido = row || db.prepare(`
+        SELECT id, filename, is_animated FROM stickers ORDER BY RANDOM() LIMIT 1
+    `).get();
+
+    if (!elegido) return null;
+
+    const filePath = path.join(STICKERS_DIR, elegido.filename);
+    if (!fs.existsSync(filePath)) {
+        // Limpiar registro huérfano si el archivo fue borrado manualmente
+        db.prepare('DELETE FROM stickers WHERE id = :id').run({ id: elegido.id });
+        return obtenerStickerAleatorio(excludeFilename);
+    }
+
+    return {
+        ...elegido,
+        buffer: fs.readFileSync(filePath)
+    };
+}
+
+export function contarStickers() {
+    const row = db.prepare('SELECT COUNT(*) AS total FROM stickers').get();
+    return row?.total ?? 0;
+}

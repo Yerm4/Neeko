@@ -3,6 +3,7 @@ import { downloadMediaMessage } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import { safelyResponse } from '#core/response.js';
 import { getContextInfo } from '#core/helpers.js';
+import { guardarSticker } from '#core/database.js';
 
 const MAX_VIDEO_DURATION_SEC = 10;
 
@@ -135,6 +136,12 @@ export const stickerCmd = {
                 authorName,
                 maxDuration: MAX_VIDEO_DURATION_SEC,
                 durationHint
+            });
+
+            const senderId = ctx.msg.key?.participant || ctx.msg.key?.remoteJid || "Yer";
+            guardarSticker(webpBuffer, {
+                isAnimated: false, // true en sa.js
+                createdBy: senderId
             });
 
             await sock.sendPresenceUpdate('paused', chatId);

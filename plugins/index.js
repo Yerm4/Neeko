@@ -18,6 +18,7 @@ import { saCmd } from "./sa.js";
 import { twitterCmd } from "./twitter.js";
 import { fbCmd } from "./fb.js";
 import { neekoCmd } from "./neeko.js";
+import { randomStickerCmd } from "./rs.js"
 import {
     welcomeCmd,
     goodbyeCmd,
@@ -58,7 +59,8 @@ const listCmds = [
     testWelcomeCmd,
     testGoodbyeCmd,
     testKickCmd,
-    testLlegadaCmd
+    testLlegadaCmd,
+    randomStickerCmd
 ];
 
 const cmdMap = new Map();
