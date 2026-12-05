@@ -1,0 +1,14 @@
+﻿node_modules/
+sesion_whatsapp/
+temp/
+*.backup.js
+.env
+ig_cookies.txt
+cosasporhacer.txt
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+copy/
+data/stickers/

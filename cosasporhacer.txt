@@ -1,0 +1,106 @@
+afk: Marca al usuario como inactivo (AFK) con un motivo opcional y avisa a quienes lo mencionen o respondan.
+
+bass / blown / deep / earrape / fast / fat / nightcore / reverse / robot / slow / smooth / tupai / squirrel / chipmunk: Aplica efectos de audio con ffmpeg a una nota de voz o audio respondido y lo devuelve como nota de voz.
+
+google / googlef: Busca información en Google y devuelve resultados (y opcionalmente intenta enviar captura web).
+
+lirik / lyrics / lyric / letra: Busca y muestra la letra de una canción.
+
+buscarmenu: Muestra el menú de comandos de búsqueda.
+
+ytbuscar / ytsearch / yts: Busca videos o canales en YouTube.
+
+enable / disable / on / off / true / false / turnon / turnoff / 1 / 0: Activa o desactiva configuraciones del chat o del bot (como welcome, detect, delete/antidelete, public, antilink, antilink2, modohorny, autosticker, audios, restrict, nyimak, autoread, pconly, gconly, swonly).
+
+toimg: Convierte un sticker respondido en imagen.
+
+tovn / toptt / topt / to: Convierte un audio o video respondido en nota de voz (PTT).
+
+upload / tourl: Sube una imagen, video u otro archivo respondido y devuelve un enlace.
+
+tovideo: Convierte un sticker/webp o audio respondido en video.
+
+tts / gtts: Convierte texto en audio de voz (TTS) según el idioma indicado.
+
+gitclone / clonarepo / clonarrepo / repoclonar: Descarga y envía un repositorio de GitHub en formato .zip.
+
+instagram / ig / igdl: Descarga videos o imágenes desde un enlace de Instagram.
+
+igstory / ighistoria / ighistorias: Descarga historias de Instagram a partir de un nombre de usuario.
+
+igstalk / verig / igver: Muestra información de perfil de un usuario de Instagram.
+
+gimage / image / imagen: Busca y envía una imagen desde Google Imágenes.
+
+mediafire / mediafiredl / dlmediafire: Obtiene datos y descarga archivos desde un enlace de MediaFire.
+
+descargasmenu: Muestra el menú de comandos de descarga.
+
+pinterest / dlpinterest / pinterestdl: Busca y envía imágenes desde Pinterest.
+
+play / play2: Busca un video en YouTube y muestra opciones/botones para descargar audio o video.
+
+play.1 / play.2: Descarga audio (play.1) o video (play.2) de YouTube a partir de un texto o título.
+
+tiktokfoto / tiktokphoto: Obtiene la foto de perfil de un usuario de TikTok.
+
+tiktok: Descarga un video de TikTok sin marca de agua a partir de su enlace.
+
+yta / ytmp3: Descarga el audio (MP3) de un video de YouTube desde su enlace.
+
+ytv / ytvmp4 / ytmp4: Descarga el video de YouTube desde su enlace.
+
+nidos / nido: Comando de ejemplo/prueba que muestra botones de nidos de Pokémon y responde según la opción elegida.
+
+love / gay2 / lesbiana / pajero / pajera / puto / puta / manco / manca / rata / prostituta / prostituto: Juegos/calculadoras de humor con porcentajes aleatorios aplicados a un nombre o mención.
+
+dado / dados: Envía un sticker/imagen aleatoria de un dado.
+
+doxxeo / doxxear / doxeo / doxear / doxxeame / doxeame: Simula un "doxxeo" con datos falsos y porcentajes aleatorios como broma.
+
+formarpareja / formarparejas: Empareja aleatoriamente a dos participantes del grupo.
+
+gay: Genera una imagen con filtro arcoíris sobre la foto de perfil y envía un audio.
+
+juegosmenu: Muestra el menú de comandos de juegos y diversión.
+
+multijuegos / juegos: Muestra botones interactivos para lanzar distintos minijuegos aleatorios en grupos.
+
+ppt: Permite jugar a piedra, papel o tijera contra el bot (con recompensas o pérdidas de monedas del juego).
+
+pregunta / preguntas / apakah: Responde con una respuesta aleatoria a una pregunta del usuario.
+
+reto: Envía un reto aleatorio para dinámicas o juegos.
+
+bot / simi / simsimi / alexa / bixby / cortana / siri / okgoogle: Chat conversacional usando la API de SimSimi.
+
+verdad: Envía una pregunta de "verdad" aleatoria para dinámicas de grupo.
+
+simulate / simular: Simula eventos grupales (add/welcome, remove/bye/kick, promote, demote) para probar mensajes del grupo.
+
+add / agregar / añadir / +: Añade uno o más números a un grupo de WhatsApp.
+
+admins / @admins / dmins: Menciona a los administradores del grupo junto con un mensaje opcional.
+
+group / grupo: Abre o cierra el chat de un grupo (abrir/open o cerrar/close).
+
+opengumuman / oannounce / ohiddentag / hidetag / notificar / noti / notify / notifi: Envía un mensaje o reenvía contenido mencionando en secreto a todos los integrantes del grupo.
+
+kick / sacar / ban: Expulsa del grupo a los usuarios mencionados.
+
+enlace / link / linkgroup / linkgrupo: Obtiene y envía el enlace de invitación del grupo.
+
+Patrones de ese bot que sí vale la pena adaptar a tu arquitectura
+Hooks de ciclo de vida (before / all / after): En handler.js, antes de evaluar si el mensaje es un comando con prefijo, el bot recorre los plugins buscando funciones before(m) o all(m). En tu core/, un sistema de middlewares o hooks pasivos te permitiría implementar funciones como AFK (detectar menciones a alguien ausente), Anti-Link, Auto-Sticker (si alguien manda imagen en un chat con esa opción activa) o palabras clave sin prefijo sin ensuciar tu index.js.
+
+Sistema de customPrefix por comando: Además de los prefijos globales (., /, !), cada plugin puede definir su propio prefijo o expresión regular (customPrefix). Eso te serviría si luego quieres comandos que respondan sin símbolo (por ejemplo, bot ... o reacciones a audios).
+
+Eventos de grupo centralizados (participantsUpdate / deleteUpdate): Ese proyecto escucha eventos del socket como entrada/salida de miembros (para bienvenidas/despedidas configurables por grupo) y eliminación de mensajes (antidelete). Puedes agregar un módulo core/eventosGrupo.js para manejar eso de forma ordenada.
+
+Estrategia de fallback en Stickers (lib/sticker.js): Como ya tienes workers/convertirSticker.js, fíjate en cómo su sticker.js encadena varios métodos (ffmpeg + node-webpmux para inyectar metadatos EXIF de pack/autor, o wa-sticker-formatter como respaldo) si el primer intento falla con videos largos o formatos raros.
+
+Comandos de grupo y utilidades rápidas: Ya tienes add.js, ban.js y delete.js; de su lista te faltarían los clásicos de administración y utilidad diaria como hidetag / notificar (mencionar a todos ocultando la lista), grupo (abrir/cerrar), enlace (link de invitación), toimg (sticker a imagen), tovn (audio/video a nota de voz) y viewonce / readviewonce (aunque veo que ya tienes view.js, probablemente va por ahí).
+
+Persistencia ligera por chat/usuario: Si aún no tienes base de datos (o solo usas memoria), su enfoque de guardar configuraciones por grupo (welcome, antilink, detect) y estado de usuarios (afk, warn, limit) en un JSON sincronizado (lowdb) o SQLite te permitiría hacer persistentes los ajustes de cada grupo.
+
+quiero añadir un comando para reaccionar a un mensaje
