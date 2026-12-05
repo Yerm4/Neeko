@@ -3,10 +3,11 @@ import { writeFile, unlink, readFile } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { randomUUID } from 'crypto';
+import { inspeccionarBufferWebp } from '#core/stickerInspector.js';
 
-const MAX_WEBP_BYTES = 900 * 1024; // Dispara el respaldo si supera 900 KB antes del EXIF
-const MAX_FINAL_STICKER_BYTES = 980 * 1024; // Tope estricto con EXIF para evitar que WhatsApp lo congele
-const BITRATE_ALTO_KBPS = 2800; // Umbral de entrada para enrutar directo a 10 FPS
+const MAX_WEBP_BYTES = 900 * 1024;
+const MAX_FINAL_STICKER_BYTES = 980 * 1024;
+const BITRATE_ALTO_KBPS = 2800;
 
 const DEFAULT_PACK_ID = process.env.STICKER_PACK_ID || 'com.neeko.bot.pack';
 const DEFAULT_PACK_NAME = process.env.STICKER_PACK_NAME || 'Neeko || Bot';
@@ -24,20 +25,18 @@ function construirExifWhatsApp(packName, authorName) {
 
     const jsonBuffer = Buffer.from(jsonPayload, 'utf8');
 
+    // Cabecera TIFF Little-Endian con el tag propietario de WhatsApp: 0x5741 (0x41, 0x57)
     const exifAttr = Buffer.from([
-        0x49, 0x49, 0x2a, 0x00, // Cabecera TIFF Little-Endian ('II' + 42)
-        0x08, 0x00, 0x00, 0x00, // Offset al primer IFD (8 bytes)
-        0x01, 0x00,             // Número de entradas IFD (1)
-        0x86, 0x92,             // Tag 0x9286 (UserComment)
+        0x49, 0x49, 0x2a, 0x00, // 'II' + 42
+        0x08, 0x00, 0x00, 0x00, // Offset primer IFD = 8
+        0x01, 0x00,             // Número de entradas IFD = 1
+        0x41, 0x57,             // Tag 0x5741 (WhatsApp Sticker Metadata)
         0x07, 0x00,             // Tipo UNDEFINED (7)
-        jsonBuffer.length & 0xff,
-        (jsonBuffer.length >> 8) & 0xff,
-        (jsonBuffer.length >> 16) & 0xff,
-        (jsonBuffer.length >> 24) & 0xff,
-        0x1a, 0x00, 0x00, 0x00, // Offset del JSON (26 bytes)
-        0x00, 0x00, 0x00, 0x00  // Siguiente IFD (ninguno)
+        0x00, 0x00, 0x00, 0x00, // Longitud del JSON (se escribe abajo en LE)
+        0x16, 0x00, 0x00, 0x00  // Offset del JSON = 22 bytes (0x16)
     ]);
 
+    exifAttr.writeUInt32LE(jsonBuffer.length, 14);
     return Buffer.concat([exifAttr, jsonBuffer]);
 }
 
@@ -96,9 +95,7 @@ function inyectarExifDirecto(webpBuffer, exifData) {
         const paddedSize = size + (size & 1);
         offset += 8 + paddedSize;
 
-        if (fourCC === 'EXIF') {
-            continue;
-        }
+        if (fourCC === 'EXIF') continue;
 
         if (fourCC === 'VP8X' && payload.length >= 10) {
             vp8xPayload = Buffer.from(payload);
@@ -121,7 +118,6 @@ function inyectarExifDirecto(webpBuffer, exifData) {
     }
 
     if (vp8xPayload) {
-        // Activa el bit EXIF (0x08) en la cabecera VP8X existente
         vp8xPayload[0] |= 0x08;
     } else {
         vp8xPayload = Buffer.alloc(10);
@@ -293,12 +289,6 @@ async function convertirConFfmpeg(bufferEntrada, esVideo = false, metadata = {})
             const bitrateKbps = (bufferEntrada.length * 8) / (duracionParaBitrate * 1000);
 
             perfil = calcularPerfilCalidad(duracionEfectiva, bitrateKbps);
-
-            if (perfil.preFiltrado) {
-                console.warn(
-                    `[StickerWorker] Bitrate alto (${Math.round(bitrateKbps)} kbps), iniciando directo a ${perfil.fps}fps`
-                );
-            }
         }
 
         await ejecutarFfmpegWebp(inputPath, outputPath, esVideo, {
@@ -309,7 +299,6 @@ async function convertirConFfmpeg(bufferEntrada, esVideo = false, metadata = {})
         let outBuffer = await readFile(outputPath);
 
         if (esVideo && outBuffer.length > MAX_WEBP_BYTES) {
-            const pesoInicialKB = (outBuffer.length / 1024).toFixed(1);
             const perfilRespaldo = duracionEfectiva <= 7.5
                 ? { fps: 10, quality: 14, compressionLevel: 5 }
                 : { fps: 9, quality: 9, compressionLevel: 6 };
@@ -320,19 +309,17 @@ async function convertirConFfmpeg(bufferEntrada, esVideo = false, metadata = {})
             });
 
             outBuffer = await readFile(outputPath);
-            const pesoFinalKB = (outBuffer.length / 1024).toFixed(1);
-            console.warn(
-                `[StickerWorker] Respaldo Plan 2 (${duracionEfectiva.toFixed(2)}s -> ${perfilRespaldo.fps}fps): ${pesoInicialKB} KB -> ${pesoFinalKB} KB`
-            );
         }
 
         await limpiar();
 
+        const diagnosticoPre = inspeccionarBufferWebp(outBuffer, 'Post-FFmpeg');
         const exifData = construirExifWhatsApp(
             metadata.packName ?? DEFAULT_PACK_NAME,
             metadata.authorName ?? DEFAULT_AUTHOR_NAME
         );
         const webpConExif = inyectarExifDirecto(outBuffer, exifData);
+        const diagnosticoPost = inspeccionarBufferWebp(webpConExif, 'Post-EXIF');
 
         if (esVideo && webpConExif.length > MAX_FINAL_STICKER_BYTES) {
             const pesoExcedidoKB = (webpConExif.length / 1024).toFixed(1);
@@ -341,7 +328,7 @@ async function convertirConFfmpeg(bufferEntrada, esVideo = false, metadata = {})
             );
         }
 
-        return webpConExif;
+        return { webpConExif, diagnosticoPre, diagnosticoPost };
     } catch (err) {
         await limpiar();
         throw err;
@@ -375,7 +362,7 @@ process.on('message', (payload) => {
                 throw new Error('Buffer de entrada vacío en el worker de stickers');
             }
 
-            const bufferWebp = await convertirConFfmpeg(
+            const { webpConExif, diagnosticoPre, diagnosticoPost } = await convertirConFfmpeg(
                 bufferEntrada,
                 Boolean(payload.esVideo),
                 {
@@ -388,7 +375,9 @@ process.on('message', (payload) => {
 
             enviarYSalir({
                 ok: true,
-                bufferBase64: bufferWebp.toString('base64')
+                bufferBase64: webpConExif.toString('base64'),
+                diagnosticoPre,
+                diagnosticoPost
             });
         } catch (error) {
             console.error('Error en worker de sticker:', error);

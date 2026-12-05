@@ -1,9 +1,11 @@
+import path from 'node:path';
 import { fork } from 'child_process';
 import { downloadMediaMessage } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import { safelyResponse } from '#core/response.js';
 import { getContextInfo } from '#core/helpers.js';
 import { guardarSticker } from '#core/database.js';
+import { auditarFlujoSticker, inspeccionarBufferWebp } from '#core/stickerInspector.js';
 
 const MAX_VIDEO_DURATION_SEC = 10;
 
@@ -30,7 +32,11 @@ function convertirStickerWorker(bufferMedia, esVideo = false, metadata = {}) {
             clearTimeout(timer);
 
             if (data?.ok && data?.bufferBase64) {
-                resolve(Buffer.from(data.bufferBase64, 'base64'));
+                resolve({
+                    bufferWebp: Buffer.from(data.bufferBase64, 'base64'),
+                    diagnosticoPre: data.diagnosticoPre,
+                    diagnosticoPost: data.diagnosticoPost
+                });
             } else {
                 reject(new Error(data?.error || 'No se pudo convertir el medio'));
             }
@@ -127,29 +133,44 @@ export const stickerCmd = {
             const fallbackId = (msg.key?.participant || msg.key?.remoteJid || '')
                 .split('@')[0]
                 .slice(-6);
+            const packName = 'Neeko || Bot';
             const authorName = `User: ${rawPushName || fallbackId || 'Usuario'}`;
-
             const durationHint = Number(mensajeObjetivo.videoMessage?.seconds) || undefined;
 
-            const bufferWebp = await convertirStickerWorker(bufferMedia, tieneVideo, {
-                packName: 'Neeko || Bot',
+            const { bufferWebp } = await convertirStickerWorker(bufferMedia, tieneVideo, {
+                packName,
                 authorName,
                 maxDuration: MAX_VIDEO_DURATION_SEC,
                 durationHint
             });
 
             const senderId = ctx.msg.key?.participant || ctx.msg.key?.remoteJid || 'Yer';
-            guardarSticker(bufferWebp, {
+            const savedFilename = guardarSticker(bufferWebp, {
                 isAnimated: tieneVideo,
                 createdBy: senderId
             });
 
             await sock.sendPresenceUpdate('paused', chatId);
-            await sock.sendMessage(
+            const sentMsg = await sock.sendMessage(
                 chatId,
                 { sticker: bufferWebp, isAnimated: tieneVideo },
                 { quoted: msg }
             );
+
+            auditarFlujoSticker({
+                etapaEntrada: {
+                    pushName: msg.pushName || null,
+                    packName,
+                    authorName,
+                    esVideo: tieneVideo,
+                    bytesEntrada: bufferMedia.length
+                },
+                bufferPostExif: bufferWebp,
+                archivoGuardadoPath: savedFilename
+                    ? path.resolve('data', 'stickers', savedFilename)
+                    : null,
+                respuestaBaileys: sentMsg
+            });
         } catch (error) {
             console.error('Error al crear sticker:', error);
             await sock.sendPresenceUpdate('paused', chatId);
@@ -160,6 +181,63 @@ export const stickerCmd = {
                 : `No pude convertir ese ${tieneVideo ? 'video' : 'archivo'}`;
 
             await safelyResponse(sock, msg, motivo, true);
+        }
+    }
+};
+
+export const debugStickerCmd = {
+    name: 'debugsticker',
+    triggers: ['!debugsticker', '!ds'],
+    cooldown: 3 * 1000,
+    onlyAdmin: false,
+    onlyGroup: false,
+
+    async execute(ctx) {
+        const { sock, msg, chatId } = ctx;
+        const ctxInfo = getContextInfo(msg);
+        const citado = ctxInfo?.quotedMessage;
+
+        if (!citado?.stickerMessage) {
+            await safelyResponse(sock, msg, 'Responde a un sticker con *!debugsticker* para analizar sus metadatos.', true);
+            return;
+        }
+
+        try {
+            const buffer = await downloadMediaMessage(
+                {
+                    key: {
+                        remoteJid: chatId,
+                        fromMe: false,
+                        id: ctxInfo.stanzaId,
+                        participant: ctxInfo.participant
+                    },
+                    message: citado
+                },
+                'buffer',
+                {},
+                {
+                    logger: pino({ level: 'silent' }),
+                    reuploadRequest: sock.updateMediaMessage
+                }
+            );
+
+            const info = inspeccionarBufferWebp(buffer, 'Sticker recibido en chat');
+            const st = citado.stickerMessage;
+
+            const reporte =
+`*Inspección del Sticker*
+• *Peso:* ${info.tamanoKB} KB
+• *Chunks:* ${info.chunks.join(' → ')}
+• *VP8X:* ${info.tieneVP8X ? 'Sí' : 'No'} | *Bit EXIF:* ${info.flagExifActivo ? 'Activo' : 'Apagado'}
+• *Chunk EXIF:* ${info.tieneChunkExif ? 'Sí' : 'No'} | *Tag:* ${info.exifTagHex || 'N/A'} ${info.esTagWhatsApp ? '(WhatsApp OK)' : '(No es 0x5741)'}
+• *isAnimated (proto):* ${Boolean(st.isAnimated)}
+• *Pack:* ${info.jsonExif?.['sticker-pack-name'] || 'No encontrado'}
+• *Autor:* ${info.jsonExif?.['sticker-pack-publisher'] || 'No encontrado'}
+${info.errores.length ? `\n*Alertas:*\n- ${info.errores.join('\n- ')}` : ''}`;
+
+            await safelyResponse(sock, msg, reporte, true);
+        } catch (err) {
+            await safelyResponse(sock, msg, `Error inspeccionando el sticker: ${err.message}`, true);
         }
     }
 };

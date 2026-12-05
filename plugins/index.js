@@ -2,6 +2,17 @@
 import { isAdmin } from '#core/permisos.js';
 import { safelyResponse } from '#core/response.js';
 
+import {
+    welcomeCmd,
+    goodbyeCmd,
+    setWelcomeCmd,
+    setGoodbyeCmd,
+    setKickCmd,
+    testWelcomeCmd,
+    testGoodbyeCmd,
+    testKickCmd,
+    testLlegadaCmd
+} from './group.js';
 import { deleteCmd } from './delete.js';
 import { sayCmd } from './say.js';
 import { gelbooruCmd } from './gelbooru.js';
@@ -19,17 +30,8 @@ import { twitterCmd } from "./twitter.js";
 import { fbCmd } from "./fb.js";
 import { neekoCmd } from "./neeko.js";
 import { randomStickerCmd } from "./rs.js"
-import {
-    welcomeCmd,
-    goodbyeCmd,
-    setWelcomeCmd,
-    setGoodbyeCmd,
-    setKickCmd,
-    testWelcomeCmd,
-    testGoodbyeCmd,
-    testKickCmd,
-    testLlegadaCmd
-} from './group.js';
+import { stickerCmd, debugStickerCmd } from './sticker.js';
+
 
 import { randomCmd } from './random.js';
 
@@ -60,7 +62,8 @@ const listCmds = [
     testGoodbyeCmd,
     testKickCmd,
     testLlegadaCmd,
-    randomStickerCmd
+    randomStickerCmd,
+    debugStickerCmd,
 ];
 
 const cmdMap = new Map();
