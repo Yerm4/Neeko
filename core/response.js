@@ -17,9 +17,7 @@ export async function safelyResponse(
 
     await sock.sendPresenceUpdate('paused', chatId);
     return await sock.sendMessage(
-        chatId,
-        {
-            text: textRespuesta,
+        chatId, { text: textRespuesta,
             ...extraPayload
         },
         citarMensaje ? { quoted: msg } : {}

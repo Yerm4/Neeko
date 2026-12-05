@@ -1,20 +1,37 @@
-﻿import { safelyResponse } from '#core/response.js';
+﻿import fs from 'node:fs';
+import path from 'node:path';
+import { safelyResponse } from '#core/response.js';
 
 const CANAL_URL = 'https://whatsapp.com/channel/0029VbECk1EFSAt7sWsPrc1f';
 const GITHUB_URL = 'https://github.com/Yerm4/Neeko';
-const THUMBNAIL_URL = 'https://raw.githubusercontent.com/Yerm4/Neeko/main/assets/media/img/neeko.jpg';
+const THUMB_PATH = path.resolve('assets', 'media', 'img', 'neeko.jpg');
 
-function construirPreview() {
+let cachedThumb;
+
+function obtenerMiniatura() {
+    if (cachedThumb !== undefined) return cachedThumb || undefined;
+
+    try {
+        const buffer = fs.readFileSync(THUMB_PATH);
+        cachedThumb = buffer;
+        return buffer;
+    } catch {
+        console.warn(`[General] No se encontró la miniatura en: ${THUMB_PATH}`);
+        cachedThumb = null;
+        return undefined;
+    }
+}
+
+function construirLinkPreview() {
+    const jpegThumbnail = obtenerMiniatura();
+
     return {
-        contextInfo: {
-            externalAdReply: {
-                title: 'Neeko Bot • Canal Oficial',
-                body: 'Novedades, actualizaciones y avisos',
-                mediaType: 1,
-                renderLargerThumbnail: true,
-                thumbnailUrl: THUMBNAIL_URL,
-                sourceUrl: CANAL_URL
-            }
+        linkPreview: {
+            'canonical-url': CANAL_URL,
+            'matched-text': CANAL_URL,
+            title: 'Neeko Bot • Canal Oficial',
+            description: 'Novedades, actualizaciones y avisos',
+            ...(jpegThumbnail ? { jpegThumbnail } : {})
         }
     };
 }
@@ -33,7 +50,7 @@ export const infoCmd = {
 *GitHub:* ${GITHUB_URL}
 ¿Encontraste un bug o te gustaría una nueva función? Escríbeme, me ayudas un montón: +584121569143`;
 
-        await safelyResponse(sock, msg, texto, false, construirPreview());
+        await safelyResponse(sock, msg, texto, true, construirLinkPreview());
     }
 };
 
@@ -80,6 +97,6 @@ export const helpCmd = {
 
 *Canal de WhatsApp:* ${CANAL_URL}`;
 
-        await safelyResponse(sock, msg, texto, false, construirPreview());
+        await safelyResponse(sock, msg, texto, true, construirLinkPreview());
     }
 };
