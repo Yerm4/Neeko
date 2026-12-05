@@ -1,4 +1,17 @@
-﻿import { safelyResponse } from '#core/response.js';
+﻿import fs from 'node:fs';
+import path from 'node:path';
+import { safelyResponse } from '#core/response.js';
+const CANAL_URL = 'https://whatsapp.com/channel/0029VbECk1EFSAt7sWsPrc1f';
+const GITHUB_URL = "https://github.com/Yerm4/Neeko"
+const THUMB_PATH = path.resolve('assets', 'media', 'img', 'neeko.webp');
+
+function obtenerMiniatura() {
+    try {
+        return fs.readFileSync(THUMB_PATH);
+    } catch {
+        return undefined;
+    }
+}
 
 export const infoCmd = {
     name: 'info',
@@ -10,14 +23,26 @@ export const infoCmd = {
     async execute(ctx) {
         const { sock, msg, botState } = ctx;
         const senderName = (msg.pushName || '').trim() || 'Usuario';
+        const texto = 
+`*Canal de Whatsapp:* ${CANAL_URL}
+*Github:* ${GITHUB_URL}
+Encontraste un bug o te gustaria una nueva función? Escribeme, me ayudas un monton +584121569143`
         await safelyResponse(
             sock,
             msg,
-`*Canal de Whatsapp:* https://whatsapp.com/channel/0029VbECk1EFSAt7sWsPrc1f20:05
-*Github:* https://github.com/Yerm4/Neeko
-Encontraste un bug o te gustaria una nueva función? Escribeme, me ayudas un monton +584121569143
-`,
-            true
+            texto,
+            true, {
+                contextInfo: {
+                    externalAdReply: {
+                        title: 'Neeko Bot • Canal Oficial',
+                        body: 'Novedades, actualizaciones y avisos',
+                        mediaType: 1,
+                        renderLargerThumbnail: true,
+                        thumbnail: obtenerMiniatura(),
+                        sourceUrl: CANAL_URL
+                    }
+                }
+            }
         );
     }
 };
@@ -31,12 +56,10 @@ export const helpCmd = {
 
     async execute(ctx) {
         const { sock, msg } = ctx;
-        await safelyResponse(
-            sock,
-            msg,
+        const texto =
 `*General*
-- *!help* — Muestra este menú
-- *!info* — Información del bot
+- *!help* — Muestra este menú de ayuda
+- *!info* — Información del bot y creadorgi
 - *!s* — Crea un sticker
 - *!sa* - Crea un sticker con audio (Enviar video)
 - *!say* — Repite un mensaje
@@ -58,12 +81,30 @@ export const helpCmd = {
 - *!setwelcome* - Personalizar texto de bienvenida
 - *!setgoodbye* - Personalizar texto de despedida
 - *!setkick* - Personalizar texto de expulsion
+- *test.welcome @mencion* - Probar mensaje de bienvenida (funciona tambien con goodbye y kick)
 
 *Solo Admins*
 - *!del* — Borra un mensaje
 - *!ban* — Expulsa a un usuario del grupo
-- *!add* — Añade un usuario al grupo`,
-            true
+- *!add* — Añade un usuario al grupo
+
+*Canal de Whatsapp:* ${CANAL_URL}`
+        await safelyResponse(
+            sock,
+            msg,
+            texto,
+            true, {
+                contextInfo: {
+                    externalAdReply: {
+                        title: 'Neeko Bot • Canal Oficial',
+                        body: 'Novedades, actualizaciones y avisos',
+                        mediaType: 1,
+                        renderLargerThumbnail: true,
+                        thumbnail: obtenerMiniatura(),
+                        sourceUrl: CANAL_URL
+                    }
+                }
+            }
         );
     }
 };

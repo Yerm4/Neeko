@@ -244,12 +244,6 @@ export const saCmd = {
 
             if (!bufferAudio) {
                 await sock.sendMessage(chatId, { sticker: bufferWebp }, { quoted: msg });
-                await safelyResponse(
-                    sock,
-                    msg,
-                    'Ese video no tiene pista de audio válida, así que lo envié como sticker animado normal.',
-                    true
-                );
                 return;
             }
 

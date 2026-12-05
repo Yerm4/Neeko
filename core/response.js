@@ -1,6 +1,12 @@
 ﻿const esperar = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-export async function safelyResponse(sock, msg, textRespuesta, citarMensaje = true) {
+export async function safelyResponse(
+    sock,
+    msg,
+    textRespuesta,
+    citarMensaje = true,
+    extraPayload = {}
+) {
     const chatId = msg.key.remoteJid;
 
     await sock.readMessages([msg.key]);
@@ -12,7 +18,10 @@ export async function safelyResponse(sock, msg, textRespuesta, citarMensaje = tr
     await sock.sendPresenceUpdate('paused', chatId);
     return await sock.sendMessage(
         chatId,
-        { text: textRespuesta },
+        {
+            text: textRespuesta,
+            ...extraPayload
+        },
         citarMensaje ? { quoted: msg } : {}
     );
 }
