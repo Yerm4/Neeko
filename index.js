@@ -81,6 +81,18 @@ function initMessageDedupStore() {
     `);
 
     cleanupOldProcessedMessages();
+
+    // Precargar en RAM los IDs más recientes de SQLite
+    const recentRows = db.prepare(`
+        SELECT msg_id FROM processed_messages
+        ORDER BY processed_at DESC
+        LIMIT ?
+    `).all(MAX_PROCESSED_IDS_RAM);
+
+    for (let i = recentRows.length - 1; i >= 0; i--) {
+        rememberIdInRam(recentRows[i].msg_id);
+    }
+
     if (!dedupCleanupTimer) {
         dedupCleanupTimer = setInterval(cleanupOldProcessedMessages, 6 * 60 * 60 * 1000);
         dedupCleanupTimer.unref?.();
@@ -105,10 +117,6 @@ function rememberIdInRam(msgId) {
     }
 }
 
-/**
- * Reclama de forma síncrona y atómica el procesamiento de un msgId.
- * Devuelve true únicamente la primera vez que se ve el msgId en toda la vida del bot.
- */
 function claimMessageForProcessing(msgId, chatId) {
     if (!msgId) return false;
     if (inFlightMsgIds.has(msgId) || processedMsgIds.has(msgId)) {
@@ -283,7 +291,6 @@ function startZombieWatchdog(sock) {
     watchdogTimer = setInterval(() => {
         if (isShuttingDown || globalSock !== sock || !isSocketOpen) return;
         const silentMs = Date.now() - lastActivityAt;
-        // Issue #2302: Si no hay actividad WS en 2.5 minutos, forzar cierre limpio del socket zombi
         if (silentMs > 150_000) {
             warnOriginal(`[Watchdog] Sin actividad por ${Math.round(silentMs / 1000)}s. Reiniciando socket...`);
             try {
@@ -345,7 +352,6 @@ async function startNeeko() {
             getMessage: async (key) => getCachedMessage(key)
         });
 
-        // Envolver sendMessage para guardar en caché los mensajes salientes
         const origSendMessage = sock.sendMessage.bind(sock);
         sock.sendMessage = async (jid, content, options) => {
             const sent = await origSendMessage(jid, content, options);
@@ -362,7 +368,6 @@ async function startNeeko() {
             isActiveSocket: () => globalSock === sock && !isShuttingDown
         });
 
-        // Registrar actividad en el WebSocket subyacente para el watchdog
         sock.ws?.on?.('frame', () => {
             lastActivityAt = Date.now();
         });
@@ -434,7 +439,6 @@ async function startNeeko() {
                     console.log(`[DIAG] JID: ${sock.neekoJid} | LID: ${sock.neekoLid}`);
                 }
 
-                // Esperar 5s tras abrir para no competir con offline_preview / USync (Issue #2340)
                 if (!hasNotifiedStartup && sock.user?.id) {
                     hasNotifiedStartup = true;
                     setTimeout(async () => {
@@ -468,8 +472,6 @@ async function startNeeko() {
                 const msgId = msg?.key?.id;
                 try {
                     if (!msg || !msgId) continue;
-
-                    // Ignorar notificaciones de sistema/grupo (stub messages)
                     if (msg.messageStubType) continue;
 
                     const chatId = msg.key?.remoteJid;
@@ -487,7 +489,6 @@ async function startNeeko() {
                     const msgTimestamp = toUnixSeconds(msg.messageTimestamp);
                     const nowSec = Math.floor(Date.now() / 1000);
 
-                    // 1. Bloquear reentregas antiguas por antigüedad absoluta
                     if (!msgTimestamp || nowSec - msgTimestamp > MAX_AGE_SECONDS) {
                         if (DEBUG_DIAGNOSTICO) {
                             console.log(`[DIAG] Descartado por antigüedad (${nowSec - msgTimestamp}s) en ${chatId}`);
@@ -495,12 +496,10 @@ async function startNeeko() {
                         continue;
                     }
 
-                    // 2. Ventana de estabilización inmediata tras reconexión (drenaje offline_batch)
                     if (connectedAtSec && nowSec - connectedAtSec < STARTUP_GRACE_SEC) {
                         continue;
                     }
 
-                    // 3. Bloquear mensajes generados antes de que el socket terminara de reconectar
                     if (connectedAtSec && msgTimestamp < connectedAtSec - CLOCK_SKEW_TOLERANCE_SEC) {
                         if (DEBUG_DIAGNOSTICO) {
                             console.log(`[DIAG] Descartado pre-reconexión (${connectedAtSec - msgTimestamp}s antes) en ${chatId}`);
@@ -508,12 +507,10 @@ async function startNeeko() {
                         continue;
                     }
 
-                    // 4. Filtro estricto para eco de mensajes propios
                     if (msg.key?.fromMe && nowSec - msgTimestamp > 15) {
                         continue;
                     }
 
-                    // 5. Desenvolver contenedores efímeros/viewOnce y descartar paquetes de protocolo
                     const unwrapped =
                         msg.message.ephemeralMessage?.message ||
                         msg.message.viewOnceMessage?.message ||
@@ -549,7 +546,11 @@ async function startNeeko() {
 
                     if (!text) continue;
 
-                    // 6. Reclamo atómico (RAM + SQLite): impide reprocesar tras reconexión o renegociación Signal
+                    // Ignorar mensajes self-sync de tu teléfono principal que no sean comandos
+                    if (msg.key?.fromMe && !/^[!/.]/.test(rawText)) {
+                        continue;
+                    }
+
                     if (!claimMessageForProcessing(msgId, chatId)) continue;
 
                     const timeNow = Date.now();
