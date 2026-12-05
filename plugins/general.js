@@ -13,7 +13,10 @@ export const infoCmd = {
         await safelyResponse(
             sock,
             msg,
-            `Soy *${botState.botName}*. Tu eres *${senderName}*`,
+`*Canal de Whatsapp:* https://whatsapp.com/channel/0029VbECk1EFSAt7sWsPrc1f20:05
+*Github:* https://github.com/Yerm4/Neeko
+Encontraste un bug o te gustaria una nueva función? Escribeme, me ayudas un monton +584121569143
+`,
             true
         );
     }
