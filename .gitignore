@@ -10,3 +10,4 @@ cosasporhacer.txt
 *.db-shm
 *.sqlite
 *.sqlite3
+copy/
