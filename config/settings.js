@@ -17,6 +17,10 @@ export const SETTINGS = {
         '120363412660991921@g.us'
     ],
     permitirChatsPrivados: true,
+    links: {
+        canal: 'https://whatsapp.com/channel/0029VbECk1EFSAt7sWsPrc1f',
+        github: 'https://github.com/Yerm4/Neeko'
+    },
     gelbooru: {
         apiKey: process.env.GELBOORU_API_KEY?.trim() || '',
         userId: process.env.GELBOORU_USER_ID?.trim() || ''

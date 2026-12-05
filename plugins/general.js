@@ -1,40 +1,5 @@
-﻿import fs from 'node:fs';
-import path from 'node:path';
-import { safelyResponse } from '#core/response.js';
-
-const CANAL_URL = 'https://whatsapp.com/channel/0029VbECk1EFSAt7sWsPrc1f';
-const GITHUB_URL = 'https://github.com/Yerm4/Neeko';
-const THUMB_PATH = path.resolve('assets', 'media', 'img', 'neeko.jpg');
-
-let cachedThumb;
-
-function obtenerMiniatura() {
-    if (cachedThumb !== undefined) return cachedThumb || undefined;
-
-    try {
-        const buffer = fs.readFileSync(THUMB_PATH);
-        cachedThumb = buffer;
-        return buffer;
-    } catch {
-        console.warn(`[General] No se encontró la miniatura en: ${THUMB_PATH}`);
-        cachedThumb = null;
-        return undefined;
-    }
-}
-
-function construirLinkPreview() {
-    const jpegThumbnail = obtenerMiniatura();
-
-    return {
-        linkPreview: {
-            'canonical-url': CANAL_URL,
-            'matched-text': CANAL_URL,
-            title: 'Neeko Bot • Canal Oficial',
-            description: 'Novedades, actualizaciones y avisos',
-            ...(jpegThumbnail ? { jpegThumbnail } : {})
-        }
-    };
-}
+﻿import { channelPreviewResponse } from '#core/response.js';
+import { SETTINGS } from '#config/settings.js';
 
 export const infoCmd = {
     name: 'info',
@@ -45,12 +10,14 @@ export const infoCmd = {
 
     async execute(ctx) {
         const { sock, msg } = ctx;
+        const { canal, github } = SETTINGS.links;
+
         const texto =
-`*Canal de WhatsApp:* ${CANAL_URL}
-*GitHub:* ${GITHUB_URL}
+`*Canal de WhatsApp:* ${canal}
+*GitHub:* ${github}
 ¿Encontraste un bug o te gustaría una nueva función? Escríbeme, me ayudas un montón: +584121569143`;
 
-        await safelyResponse(sock, msg, texto, true, construirLinkPreview());
+        await channelPreviewResponse(sock, msg, texto, true);
     }
 };
 
@@ -63,14 +30,19 @@ export const helpCmd = {
 
     async execute(ctx) {
         const { sock, msg } = ctx;
+        const { canal } = SETTINGS.links;
+
         const texto =
 `*General*
 - *!help* — Muestra este menú de ayuda
 - *!info* — Información del bot y creador
-- *!s* — Crea un sticker
+- *!s* — Crea un sticker (imagen o video)
 - *!sa* — Crea un sticker con audio (enviar video)
 - *!say* — Repite un mensaje
 - *!ai / !neeko* — Habla con Neeko
+
+*Consultas y Utilidades*
+- *!bcv / !tasa* — Consulta la tasa oficial del BCV (dólar y euro)
 
 *Descargas*
 - *!tt / !tik* — Descarga videos de TikTok
@@ -95,8 +67,8 @@ export const helpCmd = {
 - *!ban* — Expulsa a un usuario del grupo
 - *!add* — Añade un usuario al grupo
 
-*Canal de WhatsApp:* ${CANAL_URL}`;
+*Canal de WhatsApp:* ${canal}`;
 
-        await safelyResponse(sock, msg, texto, true, construirLinkPreview());
+        await channelPreviewResponse(sock, msg, texto, true);
     }
 };

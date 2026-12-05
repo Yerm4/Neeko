@@ -1,6 +1,6 @@
 import https from 'node:https';
 import zlib from 'node:zlib';
-import { safelyResponse } from '#core/response.js';
+import { safelyResponse, channelPreviewResponse } from '#core/response.js';
 import { SETTINGS } from '#config/settings.js';
 
 const BCV_URL = 'https://www.bcv.org.ve/';
@@ -185,7 +185,7 @@ async function obtenerTasasBCV() {
         console.error('Fallaron tanto BCV directo como CotizaVE:', apiErr.message);
         return {
             ok: false,
-            motivo: 'No pude obtener la tasa ni desde el BCV ni desde CotizaVE en este momento.'
+            motivo: 'No pude obtener la tasa BCV en este momento.'
         };
     }
 }
@@ -213,6 +213,6 @@ export const bcvCmd = {
 • *Dólar:* ${formatearMonto(resultado.dolar)}
 • *Euro:* ${formatearMonto(resultado.euro)}${notaRespaldo}`;
 
-        await safelyResponse(sock, msg, mensaje, true);
+        await channelPreviewResponse(sock, msg, mensaje, true);
     }
 };
