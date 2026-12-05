@@ -2,6 +2,22 @@
 
 const CANAL_URL = 'https://whatsapp.com/channel/0029VbECk1EFSAt7sWsPrc1f';
 const GITHUB_URL = 'https://github.com/Yerm4/Neeko';
+const THUMBNAIL_URL = 'https://raw.githubusercontent.com/Yerm4/Neeko/main/assets/media/img/neeko.jpg';
+
+function construirPreview() {
+    return {
+        contextInfo: {
+            externalAdReply: {
+                title: 'Neeko Bot • Canal Oficial',
+                body: 'Novedades, actualizaciones y avisos',
+                mediaType: 1,
+                renderLargerThumbnail: true,
+                thumbnailUrl: THUMBNAIL_URL,
+                sourceUrl: CANAL_URL
+            }
+        }
+    };
+}
 
 export const infoCmd = {
     name: 'info',
@@ -17,7 +33,7 @@ export const infoCmd = {
 *GitHub:* ${GITHUB_URL}
 ¿Encontraste un bug o te gustaría una nueva función? Escríbeme, me ayudas un montón: +584121569143`;
 
-        await safelyResponse(sock, msg, texto, true);
+        await safelyResponse(sock, msg, texto, false, construirPreview());
     }
 };
 
@@ -64,6 +80,6 @@ export const helpCmd = {
 
 *Canal de WhatsApp:* ${CANAL_URL}`;
 
-        await safelyResponse(sock, msg, texto, true);
+        await safelyResponse(sock, msg, texto, false, construirPreview());
     }
 };
