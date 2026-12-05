@@ -57,8 +57,8 @@ function convertirStickerWorker(bufferMedia, esVideo = false, metadata = {}) {
             esVideo,
             maxDuration: metadata.maxDuration || MAX_VIDEO_DURATION_SEC,
             durationHint: metadata.durationHint,
-            packName: metadata.packName || 'Made by neeko uwu',
-            authorName: metadata.authorName || 'User: Desconocido'
+            packName: metadata.packName || 'Neeko || Bot',
+            authorName: metadata.authorName || 'Made by neeko uwu'
         });
     });
 }
@@ -132,20 +132,24 @@ export const stickerCmd = {
             const durationHint = Number(mensajeObjetivo.videoMessage?.seconds) || undefined;
 
             const bufferWebp = await convertirStickerWorker(bufferMedia, tieneVideo, {
-                packName: 'Made by neeko uwu',
+                packName: 'Neeko || Bot',
                 authorName,
                 maxDuration: MAX_VIDEO_DURATION_SEC,
                 durationHint
             });
 
-            const senderId = ctx.msg.key?.participant || ctx.msg.key?.remoteJid || "Yer";
-            guardarSticker(webpBuffer, {
-                isAnimated: false, // true en sa.js
+            const senderId = ctx.msg.key?.participant || ctx.msg.key?.remoteJid || 'Yer';
+            guardarSticker(bufferWebp, {
+                isAnimated: tieneVideo,
                 createdBy: senderId
             });
 
             await sock.sendPresenceUpdate('paused', chatId);
-            await sock.sendMessage(chatId, { sticker: bufferWebp }, { quoted: msg });
+            await sock.sendMessage(
+                chatId,
+                { sticker: bufferWebp, isAnimated: tieneVideo },
+                { quoted: msg }
+            );
         } catch (error) {
             console.error('Error al crear sticker:', error);
             await sock.sendPresenceUpdate('paused', chatId);

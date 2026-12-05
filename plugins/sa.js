@@ -59,13 +59,12 @@ function convertirStickerWorker(bufferMedia, metadata = {}) {
             esVideo: true,
             maxDuration: metadata.maxDuration || TARGET_MAX_DURATION_SEC,
             durationHint: metadata.durationHint,
-            packName: metadata.packName || 'Made by neeko uwu',
-            authorName: metadata.authorName || 'User: Desconocido'
+            packName: metadata.packName || 'Neeko || Bot',
+            authorName: metadata.authorName || 'Made by neeko uwu'
         });
     });
 }
 
-// Lee los chunks ANMF del WebP para calcular su duración real y sincronizar el audio
 function obtenerDuracionWebpSegundos(webpBuffer, fallbackSeg = TARGET_MAX_DURATION_SEC) {
     if (!Buffer.isBuffer(webpBuffer) || webpBuffer.length < 12) return fallbackSeg;
     if (webpBuffer.toString('ascii', 0, 4) !== 'RIFF' || webpBuffer.toString('ascii', 8, 12) !== 'WEBP') {
@@ -231,7 +230,7 @@ export const saCmd = {
             const durationHint = Number(mensajeObjetivo.videoMessage?.seconds) || undefined;
 
             const bufferWebp = await convertirStickerWorker(bufferVideo, {
-                packName: 'Made by neeko uwu',
+                packName: 'Neeko || Bot',
                 authorName,
                 maxDuration: TARGET_MAX_DURATION_SEC,
                 durationHint
@@ -243,7 +242,11 @@ export const saCmd = {
             await sock.sendPresenceUpdate('paused', chatId);
 
             if (!bufferAudio) {
-                await sock.sendMessage(chatId, { sticker: bufferWebp }, { quoted: msg });
+                await sock.sendMessage(
+                    chatId,
+                    { sticker: bufferWebp, isAnimated: true },
+                    { quoted: msg }
+                );
                 return;
             }
 
@@ -254,7 +257,11 @@ export const saCmd = {
                 });
             } catch (nativeErr) {
                 console.error('Falló el envío nativo de sticker con audio:', nativeErr);
-                await sock.sendMessage(chatId, { sticker: bufferWebp }, { quoted: msg });
+                await sock.sendMessage(
+                    chatId,
+                    { sticker: bufferWebp, isAnimated: true },
+                    { quoted: msg }
+                );
                 await safelyResponse(
                     sock,
                     msg,
