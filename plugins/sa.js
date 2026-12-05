@@ -95,76 +95,144 @@ function obtenerDuracionWebpSegundos(webpBuffer, fallbackSeg = TARGET_MAX_DURATI
     return Math.min(10, Math.max(1, Number((totalMs / 1000).toFixed(2))));
 }
 
-function extraerAudioOpus(videoBuffer, duracionSeg) {
-    return new Promise(async (resolve, reject) => {
-        const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'neeko-sa-'));
-        const inputPath = path.join(tempDir, 'input.mp4');
-        const outputPath = path.join(tempDir, 'audio.ogg');
+function obtenerDuracionAudioOgg(oggPath) {
+    return new Promise((resolve) => {
+        const proc = spawn(
+            'ffprobe',
+            [
+                '-v', 'error',
+                '-select_streams', 'a:0',
+                '-show_entries', 'stream=codec_name:format=duration',
+                '-of', 'default=noprint_wrappers=1',
+                oggPath
+            ],
+            { stdio: ['ignore', 'pipe', 'ignore'] }
+        );
 
-        try {
-            await fs.writeFile(inputPath, videoBuffer);
+        let stdout = '';
+        const timer = setTimeout(() => {
+            proc.kill('SIGKILL');
+            resolve(null);
+        }, 8000);
 
-            await new Promise((res, rej) => {
-                const args = [
-                    '-y',
-                    '-i', inputPath,
-                    '-t', String(duracionSeg),
-                    '-vn',
-                    '-map', '0:a:0',
-                    '-c:a', 'libopus',
-                    '-ac', '1',
-                    '-ar', '48000',
-                    '-b:a', '48k',
-                    '-vbr', 'on',
-                    '-application', 'audio',
-                    outputPath
-                ];
+        proc.stdout.on('data', (chunk) => {
+            stdout += chunk.toString();
+        });
 
-                const proc = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
-                let stderr = '';
-                const timer = setTimeout(() => proc.kill('SIGKILL'), 35000);
+        proc.on('error', () => {
+            clearTimeout(timer);
+            resolve(null);
+        });
 
-                proc.stderr.on('data', (chunk) => {
-                    stderr = (stderr + chunk.toString()).slice(-3000);
-                });
+        proc.on('close', (code) => {
+            clearTimeout(timer);
+            if (code !== 0) return resolve(null);
 
-                proc.on('error', (err) => {
-                    clearTimeout(timer);
-                    rej(err);
-                });
+            const lines = stdout.trim().split('\n');
+            let codec = '';
+            let duration = 0;
 
-                proc.on('close', (code) => {
-                    clearTimeout(timer);
-                    if (code === 0) return res();
-                    if (stderr.includes('matches no streams') || stderr.includes('does not contain any stream')) {
-                        return rej(new Error('SIN_AUDIO'));
-                    }
-                    rej(new Error(stderr.trim().split('\n').slice(-2).join(' ') || 'Error ejecutando ffmpeg'));
-                });
+            for (const line of lines) {
+                const [k, v] = line.split('=');
+                if (k === 'codec_name') codec = (v || '').trim();
+                if (k === 'duration') duration = Number.parseFloat((v || '').trim());
+            }
+
+            if (codec !== 'opus' || !Number.isFinite(duration) || duration < 0.3) {
+                return resolve(null);
+            }
+
+            resolve(Math.min(TARGET_MAX_DURATION_SEC, Number(duration.toFixed(2))));
+        });
+    });
+}
+
+async function extraerAudioOpus(videoBuffer, duracionSeg) {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'neeko-sa-'));
+    const inputPath = path.join(tempDir, 'input.mp4');
+    const outputPath = path.join(tempDir, 'audio.ogg');
+
+    try {
+        await fs.writeFile(inputPath, videoBuffer);
+
+        const filtroAudio = [
+            'aresample=48000:async=1:first_pts=0',
+            `apad=whole_dur=${duracionSeg}`,
+            'asetpts=PTS-STARTPTS'
+        ].join(',');
+
+        await new Promise((res, rej) => {
+            const args = [
+                '-y',
+                '-fflags', '+genpts+igndts',
+                '-i', inputPath,
+                '-t', String(duracionSeg),
+                '-vn',
+                '-map', '0:a:0',
+                '-af', filtroAudio,
+                '-c:a', 'libopus',
+                '-ac', '1',
+                '-ar', '48000',
+                '-b:a', '48k',
+                '-vbr', 'off',
+                '-frame_duration', '20',
+                '-application', 'audio',
+                outputPath
+            ];
+
+            const proc = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
+            let stderr = '';
+            const timer = setTimeout(() => proc.kill('SIGKILL'), 35000);
+
+            proc.stderr.on('data', (chunk) => {
+                stderr = (stderr + chunk.toString()).slice(-3000);
             });
 
-            const audioBuffer = await fs.readFile(outputPath);
-            const esOggValido =
-                audioBuffer.length > 450 &&
-                audioBuffer.subarray(0, 4).toString('ascii') === 'OggS';
+            proc.on('error', (err) => {
+                clearTimeout(timer);
+                rej(err);
+            });
 
-            if (!esOggValido) {
-                resolve(null);
-            } else if (audioBuffer.length > MAX_AUDIO_BYTES) {
-                reject(new Error('AUDIO_MUY_PESADO'));
-            } else {
-                resolve(audioBuffer);
-            }
-        } catch (err) {
-            if (err.message === 'SIN_AUDIO') {
-                resolve(null);
-            } else {
-                reject(err);
-            }
-        } finally {
-            await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+            proc.on('close', (code) => {
+                clearTimeout(timer);
+                if (code === 0) return res();
+                if (stderr.includes('matches no streams') || stderr.includes('does not contain any stream')) {
+                    return rej(new Error('SIN_AUDIO'));
+                }
+                rej(new Error(stderr.trim().split('\n').slice(-2).join(' ') || 'Error ejecutando ffmpeg'));
+            });
+        });
+
+        const audioBuffer = await fs.readFile(outputPath);
+        const tieneCabeceraOgg =
+            audioBuffer.length > 64 &&
+            audioBuffer.subarray(0, 4).toString('ascii') === 'OggS';
+
+        if (!tieneCabeceraOgg) {
+            return null;
         }
-    });
+
+        if (audioBuffer.length > MAX_AUDIO_BYTES) {
+            throw new Error('AUDIO_MUY_PESADO');
+        }
+
+        const duracionReal = await obtenerDuracionAudioOgg(outputPath);
+        if (!duracionReal) {
+            return null;
+        }
+
+        return {
+            buffer: audioBuffer,
+            durationSec: duracionReal
+        };
+    } catch (err) {
+        if (err.message === 'SIN_AUDIO') {
+            return null;
+        }
+        throw err;
+    } finally {
+        await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+    }
 }
 
 export const saCmd = {
@@ -237,11 +305,11 @@ export const saCmd = {
             });
 
             const duracionSeg = obtenerDuracionWebpSegundos(bufferWebp, TARGET_MAX_DURATION_SEC);
-            const bufferAudio = await extraerAudioOpus(bufferVideo, duracionSeg);
+            const audioResultado = await extraerAudioOpus(bufferVideo, duracionSeg);
 
             await sock.sendPresenceUpdate('paused', chatId);
 
-            if (!bufferAudio) {
+            if (!audioResultado) {
                 await sock.sendMessage(
                     chatId,
                     { sticker: bufferWebp, isAnimated: true },
@@ -251,9 +319,9 @@ export const saCmd = {
             }
 
             try {
-                await sendSoundSticker(sock, chatId, bufferWebp, bufferAudio, {
+                await sendSoundSticker(sock, chatId, bufferWebp, audioResultado.buffer, {
                     quoted: msg,
-                    durationSec: duracionSeg
+                    durationSec: audioResultado.durationSec
                 });
             } catch (nativeErr) {
                 console.error('Falló el envío nativo de sticker con audio:', nativeErr);

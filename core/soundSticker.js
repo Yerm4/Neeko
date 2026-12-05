@@ -118,8 +118,11 @@ export async function sendSoundSticker(
         throw new Error('No se pudo subir el sticker o su pista de audio.');
     }
 
-    if (!audioMedia.audioMessage.seconds && Number.isFinite(durationSec) && durationSec > 0) {
-        audioMedia.audioMessage.seconds = Math.max(1, Math.round(durationSec));
+    if (Number.isFinite(durationSec) && durationSec > 0) {
+        const segundosNormalizados = Math.max(1, Math.round(durationSec));
+        if (!audioMedia.audioMessage.seconds || audioMedia.audioMessage.seconds <= 0) {
+            audioMedia.audioMessage.seconds = segundosNormalizados;
+        }
     }
 
     const full = generateWAMessageFromContent(
