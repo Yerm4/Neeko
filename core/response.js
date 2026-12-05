@@ -21,17 +21,19 @@ function obtenerMiniatura() {
     }
 }
 
-export function construirLinkPreview(canalUrl = SETTINGS.links?.canal) {
+export function construirCanalContext(canalUrl = SETTINGS.links?.canal) {
     if (!canalUrl) return {};
-    const jpegThumbnail = obtenerMiniatura();
+    const thumbnail = obtenerMiniatura();
 
     return {
-        linkPreview: {
-            'canonical-url': canalUrl,
-            'matched-text': canalUrl,
+        externalAdReply: {
             title: `${SETTINGS.botName || 'Neeko'} Bot • Canal Oficial`,
-            description: 'Novedades, actualizaciones y avisos',
-            ...(jpegThumbnail ? { jpegThumbnail } : {})
+            body: 'Novedades, actualizaciones y avisos',
+            mediaType: 1,
+            renderLargerThumbnail: false,
+            showAdAttribution: false,
+            sourceUrl: canalUrl,
+            ...(thumbnail ? { thumbnail } : {})
         }
     };
 }
@@ -63,9 +65,8 @@ export async function safelyResponse(
 }
 
 /**
- * Envía una respuesta con la tarjeta de vista previa del canal oficial.
- * Si el texto aún no contiene la URL del canal, la añade al final automáticamente
- * para que WhatsApp renderice el linkPreview correctamente.
+ * Envía una respuesta con la tarjeta clicable del canal oficial
+ * sin necesidad de incluir la URL dentro del texto del mensaje.
  */
 export async function channelPreviewResponse(
     sock,
@@ -80,12 +81,13 @@ export async function channelPreviewResponse(
         return await safelyResponse(sock, msg, textRespuesta, citarMensaje, extraPayload);
     }
 
-    const textoConCanal = textRespuesta.includes(canalUrl)
-        ? textRespuesta
-        : `${textRespuesta}\n\n*Canal oficial:* ${canalUrl}`;
+    const canalContext = construirCanalContext(canalUrl);
 
-    return await safelyResponse(sock, msg, textoConCanal, citarMensaje, {
-        ...construirLinkPreview(canalUrl),
-        ...extraPayload
+    return await safelyResponse(sock, msg, textRespuesta, citarMensaje, {
+        ...extraPayload,
+        contextInfo: {
+            ...canalContext,
+            ...extraPayload.contextInfo
+        }
     });
 }
