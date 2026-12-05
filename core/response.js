@@ -7,6 +7,7 @@ const THUMB_PATH = path.resolve('assets', 'media', 'img', 'neeko.jpg');
 
 let cachedThumb;
 let cachedNewsletterMeta = null;
+let cachedNewsletterPromise = null;
 
 function obtenerMiniatura() {
     if (cachedThumb !== undefined) return cachedThumb || undefined;
@@ -14,7 +15,7 @@ function obtenerMiniatura() {
     try {
         const buffer = fs.readFileSync(THUMB_PATH);
         if (buffer.length > 64 * 1024) {
-            console.warn(`[Response] neeko.jpg supera 64 KB; se omitirá la miniatura en linkPreview.`);
+            console.warn('[Response] neeko.jpg supera 64 KB; se omitirá la miniatura en linkPreview.');
             cachedThumb = null;
             return undefined;
         }
@@ -27,52 +28,38 @@ function obtenerMiniatura() {
     }
 }
 
-async function detectarUltimoPostId(sock, newsletterJid) {
-    const idManual = Number(SETTINGS.links?.canalPostId);
-    if (Number.isInteger(idManual) && idManual > 0) {
-        return idManual;
-    }
-
-    try {
-        const mensajes = await sock.newsletterFetchMessages('jid', newsletterJid, 10);
-        if (Array.isArray(mensajes) && mensajes.length > 0) {
-            const ids = mensajes
-                .map((m) => Number(m?.messageServerId ?? m?.serverId ?? m?.key?.serverId))
-                .filter((id) => Number.isInteger(id) && id > 0);
-
-            if (ids.length > 0) {
-                return Math.max(...ids);
-            }
-        }
-    } catch (err) {
-        console.warn('[Response] No se pudo auto-detectar el serverMessageId del canal:', err.message);
-    }
-
-    return 1;
-}
-
 async function obtenerMetadataCanal(sock, canalUrl) {
     if (cachedNewsletterMeta) return cachedNewsletterMeta;
+    if (cachedNewsletterPromise) return cachedNewsletterPromise;
 
-    const inviteCode = canalUrl?.split('/').filter(Boolean).pop();
-    if (!inviteCode) {
-        throw new Error('URL de canal inválida en SETTINGS.links.canal');
+    cachedNewsletterPromise = (async () => {
+        const inviteCode = canalUrl?.split('/').filter(Boolean).pop();
+        if (!inviteCode) {
+            throw new Error('URL de canal inválida en SETTINGS.links.canal');
+        }
+
+        const meta = await sock.newsletterMetadata('invite', inviteCode);
+        if (!meta?.id) {
+            throw new Error('WhatsApp no devolvió un JID @newsletter válido');
+        }
+
+        const idManual = Number(SETTINGS.links?.canalPostId);
+        const serverMessageId = Number.isInteger(idManual) && idManual > 0 ? idManual : undefined;
+
+        cachedNewsletterMeta = {
+            id: meta.id,
+            name: meta.name || meta.thread_metadata?.name?.text || `${SETTINGS.botName || 'Neeko'} Bot • Canal Oficial`,
+            serverMessageId
+        };
+
+        return cachedNewsletterMeta;
+    })();
+
+    try {
+        return await cachedNewsletterPromise;
+    } finally {
+        cachedNewsletterPromise = null;
     }
-
-    const meta = await sock.newsletterMetadata('invite', inviteCode);
-    if (!meta?.id) {
-        throw new Error('WhatsApp no devolvió un JID @newsletter válido');
-    }
-
-    const serverMessageId = await detectarUltimoPostId(sock, meta.id);
-
-    cachedNewsletterMeta = {
-        id: meta.id,
-        name: meta.name || meta.thread_metadata?.name?.text || `${SETTINGS.botName || 'Neeko'} Bot • Canal Oficial`,
-        serverMessageId
-    };
-
-    return cachedNewsletterMeta;
 }
 
 export async function safelyResponse(
@@ -103,7 +90,6 @@ export async function safelyResponse(
 
 /**
  * Método 1: Encabezado superior nativo de Canal (SIN URL en el texto).
- * Si falla la consulta de metadata del canal, envía el mensaje normal como respaldo.
  */
 export async function channelHeaderResponse(
     sock,
@@ -128,7 +114,7 @@ export async function channelHeaderResponse(
                 forwardedNewsletterMessageInfo: {
                     newsletterJid: canal.id,
                     newsletterName: canal.name,
-                    serverMessageId: canal.serverMessageId
+                    ...(canal.serverMessageId ? { serverMessageId: canal.serverMessageId } : {})
                 },
                 ...extraPayload.contextInfo
             }
@@ -141,7 +127,6 @@ export async function channelHeaderResponse(
 
 /**
  * Método 2: Tarjeta visual inferior linkPreview (CON URL en el texto).
- * Garantiza que el enlace del canal esté presente para que WhatsApp renderice la tarjeta.
  */
 export async function channelPreviewResponse(
     sock,
