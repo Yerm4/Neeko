@@ -1,6 +1,6 @@
 import https from 'node:https';
 import zlib from 'node:zlib';
-import { safelyResponse, channelPreviewResponse } from '#core/response.js';
+import { safelyResponse, channelHeaderResponse } from '#core/response.js';
 import { SETTINGS } from '#config/settings.js';
 
 const BCV_URL = 'https://www.bcv.org.ve/';
@@ -213,6 +213,6 @@ export const bcvCmd = {
 • *Dólar:* ${formatearMonto(resultado.dolar)}
 • *Euro:* ${formatearMonto(resultado.euro)}${notaRespaldo}`;
 
-        await channelPreviewResponse(sock, msg, mensaje, true);
+        await channelHeaderResponse(sock, msg, mensaje, true);
     }
 };

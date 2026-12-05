@@ -1,6 +1,8 @@
 ﻿try {
     process.loadEnvFile?.();
-} catch {}
+} catch {
+    // Ignorar si no existe .env o ya fue cargado con --env-file
+}
 
 export const SETTINGS = {
     botName: 'Neeko',
@@ -19,6 +21,7 @@ export const SETTINGS = {
     permitirChatsPrivados: true,
     links: {
         canal: 'https://whatsapp.com/channel/0029VbECk1EFSAt7sWsPrc1f',
+        canalPostId: null, // Opcional: número al final del enlace de un post (ej. 14)
         github: 'https://github.com/Yerm4/Neeko'
     },
     gelbooru: {
