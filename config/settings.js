@@ -10,13 +10,13 @@
     "120363412660991921@g.us"],
     permitirChatsPrivados: true,
     gelbooru: {
-        apiKey: process.env.GELBOORU_API_KEY || '',
+        apiKey: process.env.GELBOORU_API_KEY || "",
         userId: process.env.GELBOORU_USER_ID || ''
     },
     gemini: {
         apiKey: process.env.GEMINI_API_KEY || ""
     },
     cotizave: {
-        apiKey: process.env.COTIZAVE_API_KEY || ""
+        apiKey: process.env.COTIZAVE_API_KEY || null
     }
 };

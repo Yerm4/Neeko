@@ -7,7 +7,7 @@ const RUTA = "/v2/fx/VE/rates";
 const URL_COMPLETA = HOST + RUTA;
 
 async function obtenerTasasBCV() {
-    if (!API_KEY) {
+    if (!API_KEY === null) {
         return;
     }
     try {
@@ -20,7 +20,7 @@ async function obtenerTasasBCV() {
         });
 
         if (!response.ok) {
-        throw new Error(`Error HTTP: ${response.status}`);
+            throw new Error(`Error HTTP: ${response.status}`);
         }
 
         const data = await response.json();
@@ -36,6 +36,7 @@ async function obtenerTasasBCV() {
 
     } catch (error) {
         console.error("Fallo la consulta:", error.message);
+        return
     }
 }
 
@@ -49,13 +50,15 @@ export const bcvCmd = {
         const { sock, msg, chatId, rawText, timeNow, botState } = ctx;
 
         const data = obtenerTasasBCV()
+        if (!data) {
+            return
+        }
         await safelyResponse(
             sock, 
             msg, 
 `Tasa BCV dia ${data.fecha}
 Dolar: ${data.dolar}
-Euro: ${data.euro}`, 
-            true)
+Euro: ${data.euro}`, true)
             return
     }
 }
