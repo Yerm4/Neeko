@@ -1,44 +1,11 @@
 import { jidNormalizedUser } from '@whiskeysockets/baileys';
 import { safelyResponse } from '#core/response.js';
-import { getContextInfo } from '#core/helpers.js';
-
-/**
- * Convierte un número de teléfono o JID escrito en texto a un JID válido de WhatsApp.
- * Soporta formatos como:
- * - 584121234567
- * - +58 412-123 4567
- * - 04121234567 (lo normaliza a 584121234567)
- * - 584121234567@s.whatsapp.net
- */
-export function normalizarNumeroAJid(entrada) {
-    if (!entrada) return null;
-    const texto = entrada.trim();
-    if (!texto) return null;
-
-    if (texto.includes('@')) {
-        const jid = jidNormalizedUser(texto);
-        return jid.endsWith('@s.whatsapp.net') || jid.endsWith('@lid') ? jid : null;
-    }
-
-    let digitos = texto.replace(/\D/g, '');
-    if (!digitos) return null;
-
-    // Formato local venezolano (ej. 04121234567 -> 584121234567)
-    if (digitos.length === 11 && digitos.startsWith('0')) {
-        digitos = `58${digitos.slice(1)}`;
-    }
-
-    if (digitos.length < 7 || digitos.length > 15) {
-        return null;
-    }
-
-    return `${digitos}@s.whatsapp.net`;
-}
+import { getContextInfo, normalizarDestino } from '#core/helpers.js';
 
 /**
  * Determina el JID objetivo según el contexto del mensaje:
- * 1. Primera persona etiquetada (@mención)
- * 2. Número de teléfono o JID pasado como argumento
+ * 1. Primera persona etiquetada (@mención real)
+ * 2. Número de teléfono o JID escrito como argumento (incluyendo @numero, espacios o guiones)
  * 3. Autor del mensaje respondido (cita)
  * 4. Usuario que envió el comando
  */
@@ -54,19 +21,13 @@ export function obtenerObjetivoFoto(sock, msg, chatId, rawText = '') {
         };
     }
 
-    // 2. Si escribió un número o JID como argumento (ignorando tokens @mencion)
-    const argsSinMencion = rawText
-        .trim()
-        .split(/\s+/)
-        .slice(1)
-        .filter((token) => !token.startsWith('@'))
-        .join('');
-
-    if (argsSinMencion) {
-        const jidNumero = normalizarNumeroAJid(argsSinMencion);
+    // 2. Si escribió un número, @numero o JID como argumento
+    const argsTexto = rawText.trim().split(/\s+/).slice(1).join(' ');
+    if (argsTexto) {
+        const jidNumero = normalizarDestino(argsTexto);
         if (!jidNumero) {
             return {
-                error: 'Número o JID inválido.\nEjemplo: *!pfp 584121234567* o *!pfp +58 412-1234567*'
+                error: 'Número o JID inválido.\nEjemplo: *!pfp 584121234567* o *!pfp +58 412-123 4567*'
             };
         }
         return {
@@ -98,7 +59,7 @@ export function obtenerObjetivoFoto(sock, msg, chatId, rawText = '') {
 
 /**
  * Extrae la URL de la foto de perfil en alta resolución (con respaldo a preview).
- * Devuelve null si no tiene foto o si su configuración de privacidad la oculta.
+ * Devuelve null si no existe o si la privacidad la oculta.
  */
 export async function extraerFotoPerfil(sock, jid) {
     try {
@@ -133,33 +94,44 @@ export const pfpCmd = {
             return;
         }
 
-        let { jid: targetJid, esExterno } = objetivo;
+        const { jid: targetJid, esExterno } = objetivo;
 
         try {
             await sock.readMessages([msg.key]);
             await sock.sendPresenceUpdate('composing', chatId);
 
-            // Si es un número externo, verificar primero si existe en WhatsApp
-            if (esExterno && targetJid.endsWith('@s.whatsapp.net')) {
-                const [registro] = await sock.onWhatsApp(targetJid).catch(() => []);
-                if (registro && registro.exists === false) {
-                    await sock.sendPresenceUpdate('paused', chatId);
-                    await safelyResponse(sock, msg, 'Ese número no está registrado en WhatsApp.', true);
-                    return;
-                }
-                if (registro?.jid) {
-                    targetJid = jidNormalizedUser(registro.jid);
+            let fotoUrl = await extraerFotoPerfil(sock, targetJid);
+
+            // Si no devolvió foto y estamos en un grupo, probar variantes (id / lid / phoneNumber) del miembro
+            if (!fotoUrl && chatId.endsWith('@g.us')) {
+                const meta = await sock.groupMetadata(chatId).catch(() => null);
+                const miembro = (meta?.participants || []).find((p) =>
+                    [p?.id, p?.lid, p?.phoneNumber]
+                        .filter(Boolean)
+                        .map(jidNormalizedUser)
+                        .includes(targetJid)
+                );
+
+                if (miembro) {
+                    const alternativas = [miembro.id, miembro.lid, miembro.phoneNumber]
+                        .filter(Boolean)
+                        .map(jidNormalizedUser)
+                        .filter((id) => id !== targetJid);
+
+                    for (const altId of alternativas) {
+                        fotoUrl = await extraerFotoPerfil(sock, altId);
+                        if (fotoUrl) break;
+                    }
                 }
             }
 
-            const fotoUrl = await extraerFotoPerfil(sock, targetJid);
             await sock.sendPresenceUpdate('paused', chatId);
 
             if (!fotoUrl) {
                 await safelyResponse(
                     sock,
                     msg,
-                    'No pude obtener la foto de perfil (no tiene foto o su privacidad está restringida).',
+                    'No pude obtener la foto de perfil (no existe el número, no tiene foto o su privacidad está restringida).',
                     true
                 );
                 return;
