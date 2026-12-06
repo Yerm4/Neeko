@@ -27,13 +27,15 @@ import { ytmp4Cmd } from './ytmp4.js';
 import { ytmp3Cmd } from './ytmp3.js';
 import { igCmd } from './ig.js';
 import { saCmd } from './sa.js';
-import { twitterCmd, testXCmd } from './twitter.js';
+import { twitterCmd } from './twitter.js';
 import { fbCmd } from './fb.js';
 import { neekoCmd } from './neeko.js';
 import { randomStickerCmd } from './rs.js';
 import { stickerCmd } from './sticker.js';
 import { bcvCmd } from './bcv.js';
 import { pfpCmd } from './pfp.js';
+import { toImgCmd } from './toimg.js'
+import { toVidCmd } from './tovid.js'
 
 import { randomCmd } from './random.js';
 
@@ -70,7 +72,8 @@ const listCmds = [
     randomStickerCmd,
     bcvCmd,
     pfpCmd,
-    testXCmd
+    toImgCmd,
+    toVidCmd
 ];
 
 const cmdMap = new Map();

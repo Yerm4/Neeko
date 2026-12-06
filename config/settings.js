@@ -24,7 +24,8 @@ export const SETTINGS = {
     links: {
         canal: 'https://whatsapp.com/channel/0029VbECk1EFSAt7sWsPrc1f',
         canalPostId: 100,
-        github: 'https://github.com/Yerm4/Neeko'
+        github: 'https://github.com/Yerm4/Neeko',
+        kofi: 'https://ko-fi.com/yerm4'
     },
     gelbooru: {
         apiKey: process.env.GELBOORU_API_KEY?.trim() || '',

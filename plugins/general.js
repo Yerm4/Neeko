@@ -10,11 +10,12 @@ export const infoCmd = {
 
     async execute(ctx) {
         const { sock, msg } = ctx;
-        const { canal, github } = SETTINGS.links;
+        const { canal, github, kofi } = SETTINGS.links;
 
         const texto =
 `*Canal de WhatsApp:* ${canal}
 *GitHub:* ${github}
+*Ko-fi:* ${kofi}
 ¿Encontraste un bug o te gustaría una nueva función? Escríbeme, me ayudas un montón: +584121569143`;
 
         await channelPreviewResponse(sock, msg, texto, true);

@@ -27,7 +27,8 @@ export function getBotDb() {
                 goodbye INTEGER NOT NULL DEFAULT 0,
                 welcome_text TEXT,
                 goodbye_text TEXT,
-                kick_text TEXT
+                kick_text TEXT,
+                rs_enabled INTEGER NOT NULL DEFAULT 1
             );
 
             CREATE TABLE IF NOT EXISTS stickers (
@@ -40,21 +41,11 @@ export function getBotDb() {
                 created_by TEXT,
                 created_at INTEGER NOT NULL
             );
-
-            CREATE TABLE IF NOT EXISTS group_settings (
-                            chat_id TEXT PRIMARY KEY,
-                            welcome INTEGER NOT NULL DEFAULT 0,
-                            goodbye INTEGER NOT NULL DEFAULT 0,
-                            welcome_text TEXT,
-                            goodbye_text TEXT,
-                            kick_text TEXT,
-                            rs_enabled INTEGER NOT NULL DEFAULT 1
-                        );
         `);
 
         const migraciones = [
             'ALTER TABLE group_settings ADD COLUMN kick_text TEXT;',
-			'ALTER TABLE group_settings ADD COLUMN rs_enabled INTEGER NOT NULL DEFAULT 1;',
+            'ALTER TABLE group_settings ADD COLUMN rs_enabled INTEGER NOT NULL DEFAULT 1;',
             'ALTER TABLE stickers ADD COLUMN has_audio INTEGER NOT NULL DEFAULT 0;',
             'ALTER TABLE stickers ADD COLUMN audio_duration REAL;'
         ];
@@ -84,6 +75,30 @@ export function closeBotDb() {
 }
 
 let cacheConteo = { valor: null, expira: 0 };
+
+export function obtenerAudioStickerPorBuffer(webpBuffer) {
+    if (!Buffer.isBuffer(webpBuffer) || webpBuffer.length === 0) return null;
+
+    const db = getBotDb();
+    const hash = crypto.createHash('sha256').update(webpBuffer).digest('hex');
+    const row = db
+        .prepare('SELECT has_audio, audio_duration FROM stickers WHERE hash = :hash')
+        .get({ hash });
+
+    if (!row?.has_audio) return null;
+
+    const audioPath = path.join(STICKERS_DIR, `${hash}.ogg`);
+    try {
+        const audioBuffer = fs.readFileSync(audioPath);
+        if (!audioBuffer.length) return null;
+        return {
+            audioBuffer,
+            audioDuration: row.audio_duration || null
+        };
+    } catch {
+        return null;
+    }
+}
 
 export function guardarSticker(
     webpBuffer,
@@ -132,7 +147,6 @@ export function guardarSticker(
         createdAt: Math.floor(Date.now() / 1000)
     });
 
-    // Si el sticker ya existía sin audio y ahora se creó con !sa, actualizarlo con su pista de audio
     if (info.changes === 0 && tieneAudio) {
         db.prepare(`
             UPDATE stickers
@@ -164,7 +178,6 @@ export function obtenerStickerAleatorio(excludeFilename = null) {
             ORDER BY RANDOM() LIMIT 1
         `).get();
 
-    // Si solo hay 1 sticker en total y coincidió con excludeFilename, devolver ese mismo
     const elegido = row || db.prepare(`
         SELECT id, filename, is_animated, has_audio, audio_duration
         FROM stickers
@@ -180,7 +193,6 @@ export function obtenerStickerAleatorio(excludeFilename = null) {
         buffer = fs.readFileSync(filePath);
     } catch (err) {
         if (err.code === 'ENOENT') {
-            // Limpiar registro huérfano si el archivo fue borrado manualmente
             db.prepare('DELETE FROM stickers WHERE id = :id').run({ id: elegido.id });
             cacheConteo.expira = 0;
             return obtenerStickerAleatorio(excludeFilename);
@@ -199,7 +211,6 @@ export function obtenerStickerAleatorio(excludeFilename = null) {
             audioBuffer = fs.readFileSync(audioPath);
         } catch (err) {
             if (err.code === 'ENOENT') {
-                // Si el .ogg fue borrado manualmente, degradar a animado normal sin fallar
                 db.prepare(`
                     UPDATE stickers SET has_audio = 0, audio_duration = NULL WHERE id = :id
                 `).run({ id: elegido.id });
@@ -231,7 +242,7 @@ export function contarStickers() {
 
     cacheConteo = {
         valor: total,
-        expira: ahora + 60 * 1000 // Guarda el resultado por 60 segundos
+        expira: ahora + 60 * 1000
     };
 
     return total;
