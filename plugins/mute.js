@@ -160,7 +160,7 @@ export const muteCmd = {
             await safelyResponse(
                 sock,
                 msg,
-                `🔇 @${numero} fue silenciado por *${tiempoTexto}*${notaMax}. Neeko ignorará sus mensajes.`,
+                `@${numero} fue silenciado por *${tiempoTexto}*${notaMax}. Neeko ignorará sus mensajes.`,
                 true,
                 { mentions: [canonicalId] }
             );
