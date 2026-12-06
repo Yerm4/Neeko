@@ -4,32 +4,42 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { safelyResponse } from '#core/response.js';
+import { asegurarVideoCompatibleWhatsApp } from '#core/videoNormalize.js';
 
 const execFileAsync = promisify(execFile);
 
 const MAX_DURATION_SEC = 300; // 5 minutos
 const MAX_SIZE_BYTES = 35 * 1024 * 1024; // ~35 MB
 const MAX_SIZE_MB = Math.floor(MAX_SIZE_BYTES / (1024 * 1024));
+const MAX_IMAGES = 5;
+const MAX_IMAGE_BYTES = 15 * 1024 * 1024; // 15 MB por imagen
 const TEMP_DIR = path.join(os.tmpdir(), 'neeko-ytdlp');
 const COOKIES_PATH = path.resolve('config/x_cookies.txt');
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function extraerUrl(texto) {
     const match = texto.match(/https?:\/\/[^\s]+/i);
     return match ? match[0].replace(/[)>.,]+$/, '') : null;
 }
 
-function esUrlXValida(urlStr) {
+function analizarUrlX(urlStr) {
     try {
         const parsed = new URL(urlStr);
-        if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+        if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
 
         const host = parsed.hostname.replace(/^www\.|^mobile\./i, '').toLowerCase();
-        if (host !== 'x.com' && host !== 'twitter.com') return false;
+        if (host !== 'x.com' && host !== 'twitter.com') return null;
 
-        // Formato esperado: /usuario/status/1234567890 o /i/status/1234567890
-        return /^\/[^/]+\/status\/\d+/i.test(parsed.pathname);
+        const match = parsed.pathname.match(/^\/[^/]+\/status\/(\d+)/i);
+        if (!match) return null;
+
+        return {
+            url: urlStr,
+            tweetId: match[1]
+        };
     } catch {
-        return false;
+        return null;
     }
 }
 
@@ -42,49 +52,159 @@ async function obtenerArgsCookies() {
     }
 }
 
-async function tienePistaDeAudio(rutaArchivo) {
+function limpiarTextoTweet(texto) {
+    if (!texto || typeof texto !== 'string') return '';
+    return texto.replace(/https?:\/\/t\.co\/\w+/gi, '').trim();
+}
+
+function optimizarUrlImagenTwitter(rawUrl) {
     try {
-        const { stdout } = await execFileAsync(
-            'ffprobe',
-            [
-                '-v', 'error',
-                '-select_streams', 'a',
-                '-show_entries', 'stream=index',
-                '-of', 'csv=p=0',
-                rutaArchivo
-            ],
-            { timeout: 15_000 }
-        );
-        return Boolean((stdout || '').trim());
+        const u = new URL(rawUrl);
+        if (u.hostname === 'pbs.twimg.com' && u.pathname.startsWith('/media/')) {
+            u.searchParams.set('name', 'orig');
+            return u.toString();
+        }
     } catch {
-        return false;
+        // ignorar
+    }
+    return rawUrl;
+}
+
+async function fetchJsonConTimeout(url, timeoutMs = 8000) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+        const res = await fetch(url, {
+            signal: controller.signal,
+            headers: {
+                'User-Agent': 'Mozilla/5.0 (compatible; NeekoBot/1.0)',
+                Accept: 'application/json'
+            }
+        });
+        if (!res.ok) return null;
+        return await res.json();
+    } catch {
+        return null;
+    } finally {
+        clearTimeout(timer);
     }
 }
 
-async function normalizarParaWhatsApp(rutaEntrada, rutaSalida, esGifSinAudio) {
-    const args = [
-        '-y',
-        '-i', rutaEntrada,
-        '-c:v', 'libx264',
-        '-profile:v', 'baseline',
-        '-level', '3.1',
-        '-pix_fmt', 'yuv420p',
-        '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2',
-        '-movflags', '+faststart'
-    ];
+/**
+ * Consulta metadatos del tweet (FxTwitter con respaldo a Twitter Syndication)
+ * para extraer imágenes del post principal o, si este no tiene media, del citado.
+ */
+async function obtenerImagenesTweet(tweetId) {
+    // 1. Intentar con FxTwitter API
+    const fxData = await fetchJsonConTimeout(`https://api.fxtwitter.com/status/${tweetId}`);
+    const tweet = fxData?.tweet;
 
-    if (esGifSinAudio) {
-        args.push('-an');
-    } else {
-        args.push('-c:a', 'aac', '-b:a', '128k', '-ac', '2');
+    if (tweet) {
+        const fotosPrincipales = (tweet.media?.photos || [])
+            .map((p) => p?.url)
+            .filter(Boolean);
+
+        if (fotosPrincipales.length > 0) {
+            return {
+                imagenes: fotosPrincipales.slice(0, MAX_IMAGES),
+                texto: limpiarTextoTweet(tweet.text)
+            };
+        }
+
+        const tieneVideoPrincipal = Boolean(tweet.media?.videos?.length);
+        if (!tieneVideoPrincipal && tweet.quote) {
+            const fotosCitadas = (tweet.quote.media?.photos || [])
+                .map((p) => p?.url)
+                .filter(Boolean);
+
+            if (fotosCitadas.length > 0) {
+                const textoPrincipal = limpiarTextoTweet(tweet.text);
+                const textoCitado = limpiarTextoTweet(tweet.quote.text);
+                return {
+                    imagenes: fotosCitadas.slice(0, MAX_IMAGES),
+                    texto: textoPrincipal || textoCitado
+                };
+            }
+        }
+
+        return null;
     }
 
-    args.push(rutaSalida);
+    // 2. Respaldo con Twitter Syndication
+    const token = ((Number(tweetId) / 1e15) * Math.PI).toString(36).replace(/(0+|\.)/g, '');
+    const synData = await fetchJsonConTimeout(
+        `https://cdn.syndication.twimg.com/tweet-result?id=${tweetId}&token=${token}`
+    );
 
-    await execFileAsync('ffmpeg', args, {
-        timeout: 120_000,
-        maxBuffer: 10 * 1024 * 1024
-    });
+    if (!synData) return null;
+
+    const fotosSyn = (synData.mediaDetails || [])
+        .filter((m) => m?.type === 'photo' && m?.media_url_https)
+        .map((m) => m.media_url_https);
+
+    if (fotosSyn.length > 0) {
+        return {
+            imagenes: fotosSyn.slice(0, MAX_IMAGES),
+            texto: limpiarTextoTweet(synData.text)
+        };
+    }
+
+    const tieneVideoSyn = (synData.mediaDetails || []).some(
+        (m) => m?.type === 'video' || m?.type === 'animated_gif'
+    );
+
+    if (!tieneVideoSyn && synData.quoted_tweet) {
+        const fotosCitadasSyn = (synData.quoted_tweet.mediaDetails || [])
+            .filter((m) => m?.type === 'photo' && m?.media_url_https)
+            .map((m) => m.media_url_https);
+
+        if (fotosCitadasSyn.length > 0) {
+            const textoPrincipal = limpiarTextoTweet(synData.text);
+            const textoCitado = limpiarTextoTweet(synData.quoted_tweet.text);
+            return {
+                imagenes: fotosCitadasSyn.slice(0, MAX_IMAGES),
+                texto: textoPrincipal || textoCitado
+            };
+        }
+    }
+
+    return null;
+}
+
+async function descargarImagenBuffer(rawUrl) {
+    const candidatos = [...new Set([optimizarUrlImagenTwitter(rawUrl), rawUrl])];
+
+    for (const url of candidatos) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 15_000);
+        try {
+            const res = await fetch(url, {
+                signal: controller.signal,
+                headers: {
+                    'User-Agent': 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36'
+                }
+            });
+            if (!res.ok) continue;
+
+            const contentType = res.headers.get('content-type') || 'image/jpeg';
+            if (!contentType.startsWith('image/')) continue;
+
+            const arrayBuf = await res.arrayBuffer();
+            const buffer = Buffer.from(arrayBuf);
+            if (!buffer.length || buffer.length > MAX_IMAGE_BYTES) continue;
+
+            return {
+                buffer,
+                mimetype: contentType.split(';')[0].trim()
+            };
+        } catch {
+            // probar siguiente variante
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+
+    return null;
 }
 
 export const twitterCmd = {
@@ -96,9 +216,10 @@ export const twitterCmd = {
 
     async execute(ctx) {
         const { sock, msg, chatId, rawText } = ctx;
-        const url = extraerUrl(rawText);
+        const urlRaw = extraerUrl(rawText);
+        const infoUrl = urlRaw ? analizarUrlX(urlRaw) : null;
 
-        if (!url || !esUrlXValida(url)) {
+        if (!infoUrl) {
             await safelyResponse(
                 sock,
                 msg,
@@ -108,16 +229,49 @@ export const twitterCmd = {
             return;
         }
 
+        const { url, tweetId } = infoUrl;
         await fs.mkdir(TEMP_DIR, { recursive: true });
-        const idArchivo = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        const idArchivo = `x_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
         const plantillaSalida = path.join(TEMP_DIR, `${idArchivo}.%(ext)s`);
-        const cookiesArgs = await obtenerArgsCookies();
 
         try {
             await sock.readMessages([msg.key]);
             await sock.sendPresenceUpdate('composing', chatId);
 
-            // 1. Revisar metadatos rápido (solo el primer video si hay carrusel)
+            // 1. Verificar primero si el post (o su cita si no tiene media) contiene fotos
+            const packImagenes = await obtenerImagenesTweet(tweetId);
+            if (packImagenes && packImagenes.imagenes.length > 0) {
+                const descargadas = [];
+                for (const imgUrl of packImagenes.imagenes) {
+                    const imgData = await descargarImagenBuffer(imgUrl);
+                    if (imgData) descargadas.push(imgData);
+                }
+
+                if (descargadas.length > 0) {
+                    const caption = (packImagenes.texto || 'Imagen de X').slice(0, 1000);
+                    await sock.sendPresenceUpdate('paused', chatId);
+
+                    for (let i = 0; i < descargadas.length; i++) {
+                        await sock.sendMessage(
+                            chatId,
+                            {
+                                image: descargadas[i].buffer,
+                                mimetype: descargadas[i].mimetype,
+                                ...(i === 0 ? { caption } : {})
+                            },
+                            i === 0 ? { quoted: msg } : undefined
+                        );
+                        if (i < descargadas.length - 1) {
+                            await sleep(350);
+                        }
+                    }
+                    return;
+                }
+            }
+
+            // 2. Si no tiene imágenes (o es video/GIF), continuar con yt-dlp + ffmpeg
+            const cookiesArgs = await obtenerArgsCookies();
+
             const { stdout: infoRaw } = await execFileAsync(
                 'yt-dlp',
                 [
@@ -159,7 +313,6 @@ export const twitterCmd = {
                 return;
             }
 
-            // 2. Descargar limitado a 720p y máximo MAX_SIZE_MB
             await execFileAsync(
                 'yt-dlp',
                 [
@@ -167,7 +320,7 @@ export const twitterCmd = {
                     '--playlist-items', '1',
                     '--socket-timeout', '15',
                     '--max-filesize', `${MAX_SIZE_MB}M`,
-                    '-f', 'bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best[height<=720]/best',
+                    '-f', 'bestvideo[height<=720][vcodec^=avc]+bestaudio[acodec^=mp4a]/best[height<=720][vcodec^=avc][acodec^=mp4a]/bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best[height<=720]/best',
                     '--merge-output-format', 'mp4',
                     '-o', plantillaSalida,
                     url
@@ -205,12 +358,12 @@ export const twitterCmd = {
                 return;
             }
 
-            // 3. Detectar si tiene audio (video normal) o no (GIF de X) y normalizar con ffmpeg
-            const conAudio = await tienePistaDeAudio(rutaOriginal);
-            const esGif = !conAudio;
             const rutaNormalizada = path.join(TEMP_DIR, `${idArchivo}_wa.mp4`);
-
-            await normalizarParaWhatsApp(rutaOriginal, rutaNormalizada, esGif);
+            const { hasAudio } = await asegurarVideoCompatibleWhatsApp(
+                rutaOriginal,
+                rutaNormalizada
+            );
+            const esGif = !hasAudio;
 
             const statFinal = await fs.stat(rutaNormalizada);
             if (!statFinal.size || statFinal.size > MAX_SIZE_BYTES) {
@@ -244,14 +397,14 @@ export const twitterCmd = {
             await safelyResponse(
                 sock,
                 msg,
-                'No pude descargar ese contenido de X. Verifica que el post sea público y contenga video o GIF.',
+                'No pude descargar ese contenido de X. Verifica que el post sea público y contenga imagen, video o GIF.',
                 true
             );
         } finally {
             try {
                 const restos = await fs.readdir(TEMP_DIR);
                 for (const nombre of restos) {
-                    if (nombre.startsWith(`${idArchivo}.`) || nombre.startsWith(`${idArchivo}_`)) {
+                    if (nombre.startsWith(idArchivo)) {
                         await fs.unlink(path.join(TEMP_DIR, nombre)).catch(() => {});
                     }
                 }

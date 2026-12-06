@@ -5,6 +5,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { safelyResponse } from '#core/response.js';
+import { asegurarVideoCompatibleWhatsApp } from '#core/videoNormalize.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -16,7 +17,6 @@ const MAX_SIZE_BYTES = 35 * 1024 * 1024; // ~35 MB
 const MAX_SIZE_MB = Math.floor(MAX_SIZE_BYTES / (1024 * 1024));
 const TEMP_DIR = path.join(os.tmpdir(), 'neeko-ytdlp');
 
-// Busca ig_cookies.txt en la raíz del proyecto (~/neeko/ig_cookies.txt) o en cwd
 const RUTA_COOKIES_PROYECTO = path.resolve(__dirname, '..', 'ig_cookies.txt');
 const RUTA_COOKIES_CWD = path.join(process.cwd(), 'ig_cookies.txt');
 
@@ -53,72 +53,6 @@ function esUrlInstagramValida(urlStr) {
     }
 }
 
-async function inspeccionarCodecs(rutaArchivo) {
-    try {
-        const { stdout: vOut } = await execFileAsync(
-            'ffprobe',
-            [
-                '-v', 'error',
-                '-select_streams', 'v:0',
-                '-show_entries', 'stream=codec_name,pix_fmt',
-                '-of', 'default=noprint_wrappers=1:nokey=1',
-                rutaArchivo
-            ],
-            { timeout: 10_000 }
-        );
-        const [vCodec = '', pixFmt = ''] = vOut.trim().split(/\r?\n/);
-
-        const { stdout: aOut } = await execFileAsync(
-            'ffprobe',
-            [
-                '-v', 'error',
-                '-select_streams', 'a:0',
-                '-show_entries', 'stream=codec_name',
-                '-of', 'default=noprint_wrappers=1:nokey=1',
-                rutaArchivo
-            ],
-            { timeout: 10_000 }
-        );
-        const aCodec = aOut.trim().split(/\r?\n/)[0] || '';
-
-        return { vCodec, pixFmt, aCodec };
-    } catch {
-        return { vCodec: '', pixFmt: '', aCodec: '' };
-    }
-}
-
-async function asegurarVideoCompatibleWhatsApp(rutaEntrada, rutaSalida) {
-    const { vCodec, pixFmt, aCodec } = await inspeccionarCodecs(rutaEntrada);
-
-    const videoOk = vCodec === 'h264' && pixFmt === 'yuv420p';
-    const audioOk = !aCodec || aCodec === 'aac' || aCodec === 'mp3';
-
-    let argsFfmpeg;
-    if (videoOk && audioOk) {
-        // Remux instantáneo sin recodificar: solo mueve el átomo moov al inicio
-        argsFfmpeg = ['-y', '-i', rutaEntrada, '-c', 'copy', '-movflags', '+faststart', rutaSalida];
-    } else if (videoOk) {
-        // Video compatible, pero audio (ej. opus) convertido a AAC
-        argsFfmpeg = ['-y', '-i', rutaEntrada, '-c:v', 'copy', '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', rutaSalida];
-    } else {
-        // Convierte AV1 / VP9 / HEVC / 10-bit a H.264 8-bit estándar para WhatsApp
-        argsFfmpeg = [
-            '-y',
-            '-i', rutaEntrada,
-            '-c:v', 'libx264',
-            '-preset', 'veryfast',
-            '-crf', '24',
-            '-pix_fmt', 'yuv420p',
-            '-c:a', 'aac',
-            '-b:a', '128k',
-            '-movflags', '+faststart',
-            rutaSalida
-        ];
-    }
-
-    await execFileAsync('ffmpeg', argsFfmpeg, { timeout: 90_000, maxBuffer: 10 * 1024 * 1024 });
-}
-
 export const igCmd = {
     name: 'ig',
     triggers: ['!ig', '!insta', '!reel'],
@@ -141,7 +75,7 @@ export const igCmd = {
         }
 
         await fs.mkdir(TEMP_DIR, { recursive: true });
-        const idArchivo = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        const idArchivo = `ig_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
         const plantillaSalida = path.join(TEMP_DIR, `${idArchivo}.%(ext)s`);
 
         try {
@@ -150,7 +84,6 @@ export const igCmd = {
 
             const argsCookies = await obtenerArgsCookiesIg();
 
-            // 1. Revisar metadatos rápido (duración, tamaño estimado y título)
             const { stdout: infoRaw } = await execFileAsync(
                 'yt-dlp',
                 [
@@ -194,7 +127,6 @@ export const igCmd = {
                 return;
             }
 
-            // 2. Descargar priorizando H.264 (avc) + AAC (mp4a) hasta 720p
             await execFileAsync(
                 'yt-dlp',
                 [
@@ -275,7 +207,7 @@ export const igCmd = {
             try {
                 const restos = await fs.readdir(TEMP_DIR);
                 for (const nombre of restos) {
-                    if (nombre.startsWith(`${idArchivo}`)) {
+                    if (nombre.startsWith(idArchivo)) {
                         await fs.unlink(path.join(TEMP_DIR, nombre)).catch(() => {});
                     }
                 }

@@ -5,6 +5,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { safelyResponse } from '#core/response.js';
+import { asegurarVideoCompatibleWhatsApp } from '#core/videoNormalize.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -55,69 +56,6 @@ function esUrlFacebookValida(urlStr) {
     }
 }
 
-async function inspeccionarCodecs(rutaArchivo) {
-    try {
-        const { stdout: vOut } = await execFileAsync(
-            'ffprobe',
-            [
-                '-v', 'error',
-                '-select_streams', 'v:0',
-                '-show_entries', 'stream=codec_name,pix_fmt',
-                '-of', 'default=noprint_wrappers=1:nokey=1',
-                rutaArchivo
-            ],
-            { timeout: 10_000 }
-        );
-        const [vCodec = '', pixFmt = ''] = vOut.trim().split(/\r?\n/);
-
-        const { stdout: aOut } = await execFileAsync(
-            'ffprobe',
-            [
-                '-v', 'error',
-                '-select_streams', 'a:0',
-                '-show_entries', 'stream=codec_name',
-                '-of', 'default=noprint_wrappers=1:nokey=1',
-                rutaArchivo
-            ],
-            { timeout: 10_000 }
-        );
-        const aCodec = aOut.trim().split(/\r?\n/)[0] || '';
-
-        return { vCodec, pixFmt, aCodec };
-    } catch {
-        return { vCodec: '', pixFmt: '', aCodec: '' };
-    }
-}
-
-async function asegurarVideoCompatibleWhatsApp(rutaEntrada, rutaSalida) {
-    const { vCodec, pixFmt, aCodec } = await inspeccionarCodecs(rutaEntrada);
-
-    const videoOk = vCodec === 'h264' && pixFmt === 'yuv420p';
-    const audioOk = !aCodec || aCodec === 'aac' || aCodec === 'mp3';
-
-    let argsFfmpeg;
-    if (videoOk && audioOk) {
-        argsFfmpeg = ['-y', '-i', rutaEntrada, '-c', 'copy', '-movflags', '+faststart', rutaSalida];
-    } else if (videoOk) {
-        argsFfmpeg = ['-y', '-i', rutaEntrada, '-c:v', 'copy', '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', rutaSalida];
-    } else {
-        argsFfmpeg = [
-            '-y',
-            '-i', rutaEntrada,
-            '-c:v', 'libx264',
-            '-preset', 'veryfast',
-            '-crf', '24',
-            '-pix_fmt', 'yuv420p',
-            '-c:a', 'aac',
-            '-b:a', '128k',
-            '-movflags', '+faststart',
-            rutaSalida
-        ];
-    }
-
-    await execFileAsync('ffmpeg', argsFfmpeg, { timeout: 90_000, maxBuffer: 10 * 1024 * 1024 });
-}
-
 export const fbCmd = {
     name: 'fb',
     triggers: ['!fb', '!facebook'],
@@ -149,7 +87,6 @@ export const fbCmd = {
 
             const argsCookies = await obtenerArgsCookiesFb();
 
-            // 1. Revisar metadatos rápido (duración, tamaño estimado y título)
             const { stdout: infoRaw } = await execFileAsync(
                 'yt-dlp',
                 [
@@ -193,7 +130,6 @@ export const fbCmd = {
                 return;
             }
 
-            // 2. Descargar priorizando H.264 (avc) + AAC (mp4a) hasta 720p
             await execFileAsync(
                 'yt-dlp',
                 [

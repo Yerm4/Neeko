@@ -81,7 +81,7 @@ export const addCmd = {
                 await safelyResponse(
                     sock,
                     msg,
-                    'Neeko no pudo añadir a ese usuario por su privacidad.',
+                    'Neeko no pudo añadir a ese usuario por su privacidad o porque acaba de salir del grupo.',
                     true
                 );
                 return;
