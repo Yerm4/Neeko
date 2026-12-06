@@ -316,7 +316,7 @@ function obtenerMemoriaUsuario(botState, memoryKey, now) {
 export const neekoCmd = {
     name: 'neeko',
     triggers: ['!ai', '!neeko'],
-    cooldown: 15 * 1000,
+    cooldown: 8 * 1000,
     onlyAdmin: false,
     onlyGroup: true,
 
