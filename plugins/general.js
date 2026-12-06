@@ -64,6 +64,9 @@ export const helpCmd = {
 
 *Solo Admins*
 - *!del* — Borra un mensaje
+- *!mute @usuario [tiempo]* — Silencia a alguien para Neeko (10m por defecto, máx. 30m)
+- *!unmute @usuario* — Quita el silencio a un usuario
+- *!mutelist* — Lista los usuarios silenciados en el grupo
 - *!ban* — Expulsa a un usuario del grupo
 - *!add* — Añade un usuario al grupo
 
