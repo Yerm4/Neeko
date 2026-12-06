@@ -22,17 +22,21 @@ function extraerStickerMessage(mensajeObj) {
     );
 }
 
+function esContenedorWebp(buf) {
+    return (
+        Buffer.isBuffer(buf) &&
+        buf.length >= 12 &&
+        buf.toString('ascii', 0, 4) === 'RIFF' &&
+        buf.toString('ascii', 8, 12) === 'WEBP'
+    );
+}
+
 function analizarFramesWebp(webpBuffer) {
     let canvasWidth = 512;
     let canvasHeight = 512;
     const frames = [];
 
-    if (
-        !Buffer.isBuffer(webpBuffer) ||
-        webpBuffer.length < 12 ||
-        webpBuffer.toString('ascii', 0, 4) !== 'RIFF' ||
-        webpBuffer.toString('ascii', 8, 12) !== 'WEBP'
-    ) {
+    if (!esContenedorWebp(webpBuffer)) {
         return { canvasWidth, canvasHeight, frames };
     }
 
@@ -161,6 +165,17 @@ export const toVidCmd = {
                 }
             );
 
+            if (!esContenedorWebp(webpBuffer)) {
+                await sock.sendPresenceUpdate('paused', chatId);
+                await safelyResponse(
+                    sock,
+                    msg,
+                    'Ese sticker usa formato vectorial (Lottie) y no se puede convertir a video.',
+                    true
+                );
+                return;
+            }
+
             if (!esWebpAnimado(webpBuffer) && !stickerCitado.isAnimated) {
                 await sock.sendPresenceUpdate('paused', chatId);
                 await safelyResponse(
@@ -233,11 +248,11 @@ export const toVidCmd = {
 
             const filtroVideo = tieneFramesDelta
                 ? 'scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p'
-                : 'split[bg][fg];[bg]drawbox=c=white:t=fill[white];[white][fg]overlay=format=auto,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p';
+                : 'format=rgba,split[fg][bg];[bg]drawbox=c=white@1.0:t=fill:replace=1[white];[white][fg]overlay=format=rgb,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p';
 
             ffmpegArgs.push(
                 '-vf', filtroVideo,
-                '-vsync', 'vfr',
+                '-fps_mode', 'vfr',
                 '-c:v', 'libx264',
                 '-preset', 'veryfast',
                 '-crf', '23',
@@ -254,7 +269,7 @@ export const toVidCmd = {
             ffmpegArgs.push(mp4Path);
 
             await execFileAsync('ffmpeg', ffmpegArgs, {
-                timeout: 30_000,
+                timeout: 45_000,
                 maxBuffer: 15 * 1024 * 1024
             });
 
