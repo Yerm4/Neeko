@@ -35,15 +35,25 @@ export function getBotDb() {
                 hash TEXT UNIQUE NOT NULL,
                 filename TEXT NOT NULL,
                 is_animated INTEGER NOT NULL DEFAULT 0,
+                has_audio INTEGER NOT NULL DEFAULT 0,
+                audio_duration REAL,
                 created_by TEXT,
                 created_at INTEGER NOT NULL
             );
         `);
 
-        try {
-            botDb.exec('ALTER TABLE group_settings ADD COLUMN kick_text TEXT;');
-        } catch {
-            // La columna ya existe
+        const migraciones = [
+            'ALTER TABLE group_settings ADD COLUMN kick_text TEXT;',
+            'ALTER TABLE stickers ADD COLUMN has_audio INTEGER NOT NULL DEFAULT 0;',
+            'ALTER TABLE stickers ADD COLUMN audio_duration REAL;'
+        ];
+
+        for (const sql of migraciones) {
+            try {
+                botDb.exec(sql);
+            } catch {
+                // La columna ya existe
+            }
         }
     }
 
@@ -62,7 +72,12 @@ export function closeBotDb() {
     }
 }
 
-export function guardarSticker(webpBuffer, { isAnimated = false, createdBy = null } = {}) {
+let cacheConteo = { valor: null, expira: 0 };
+
+export function guardarSticker(
+    webpBuffer,
+    { isAnimated = false, createdBy = null, audioBuffer = null, audioDuration = null } = {}
+) {
     if (!Buffer.isBuffer(webpBuffer) || webpBuffer.length === 0) return null;
 
     const db = getBotDb();
@@ -74,19 +89,51 @@ export function guardarSticker(webpBuffer, { isAnimated = false, createdBy = nul
         fs.writeFileSync(filePath, webpBuffer);
     }
 
+    const tieneAudio = Buffer.isBuffer(audioBuffer) && audioBuffer.length > 0;
+    const duracionValida =
+        tieneAudio && Number.isFinite(audioDuration) && audioDuration > 0
+            ? Number(audioDuration)
+            : null;
+
+    if (tieneAudio) {
+        const audioPath = path.join(STICKERS_DIR, `${hash}.ogg`);
+        if (!fs.existsSync(audioPath)) {
+            fs.writeFileSync(audioPath, audioBuffer);
+        }
+    }
+
     const stmt = db.prepare(`
-        INSERT OR IGNORE INTO stickers (hash, filename, is_animated, created_by, created_at)
-        VALUES (:hash, :filename, :isAnimated, :createdBy, :createdAt)
+        INSERT OR IGNORE INTO stickers (
+            hash, filename, is_animated, has_audio, audio_duration, created_by, created_at
+        )
+        VALUES (
+            :hash, :filename, :isAnimated, :hasAudio, :audioDuration, :createdBy, :createdAt
+        )
     `);
 
-    stmt.run({
+    const info = stmt.run({
         hash,
         filename,
-        isAnimated: isAnimated ? 1 : 0,
+        isAnimated: isAnimated || tieneAudio ? 1 : 0,
+        hasAudio: tieneAudio ? 1 : 0,
+        audioDuration: duracionValida,
         createdBy,
         createdAt: Math.floor(Date.now() / 1000)
     });
 
+    // Si el sticker ya existía sin audio y ahora se creó con !sa, actualizarlo con su pista de audio
+    if (info.changes === 0 && tieneAudio) {
+        db.prepare(`
+            UPDATE stickers
+            SET is_animated = 1, has_audio = 1, audio_duration = :audioDuration
+            WHERE hash = :hash
+        `).run({
+            hash,
+            audioDuration: duracionValida
+        });
+    }
+
+    cacheConteo.expira = 0;
     return filename;
 }
 
@@ -95,40 +142,70 @@ export function obtenerStickerAleatorio(excludeFilename = null) {
 
     const row = excludeFilename
         ? db.prepare(`
-            SELECT id, filename, is_animated FROM stickers
+            SELECT id, filename, is_animated, has_audio, audio_duration
+            FROM stickers
             WHERE filename != :excludeFilename
             ORDER BY RANDOM() LIMIT 1
         `).get({ excludeFilename })
         : db.prepare(`
-            SELECT id, filename, is_animated FROM stickers
+            SELECT id, filename, is_animated, has_audio, audio_duration
+            FROM stickers
             ORDER BY RANDOM() LIMIT 1
         `).get();
 
     // Si solo hay 1 sticker en total y coincidió con excludeFilename, devolver ese mismo
     const elegido = row || db.prepare(`
-        SELECT id, filename, is_animated FROM stickers ORDER BY RANDOM() LIMIT 1
+        SELECT id, filename, is_animated, has_audio, audio_duration
+        FROM stickers
+        ORDER BY RANDOM() LIMIT 1
     `).get();
 
     if (!elegido) return null;
 
     const filePath = path.join(STICKERS_DIR, elegido.filename);
+    let buffer;
 
     try {
-        return {
-            ...elegido,
-            buffer: fs.readFileSync(filePath)
-        };
+        buffer = fs.readFileSync(filePath);
     } catch (err) {
         if (err.code === 'ENOENT') {
             // Limpiar registro huérfano si el archivo fue borrado manualmente
             db.prepare('DELETE FROM stickers WHERE id = :id').run({ id: elegido.id });
+            cacheConteo.expira = 0;
             return obtenerStickerAleatorio(excludeFilename);
         }
         throw err;
     }
-}
 
-let cacheConteo = { valor: null, expira: 0 };
+    let audioBuffer = null;
+    let hasAudio = Boolean(elegido.has_audio);
+
+    if (hasAudio) {
+        const audioFilename = elegido.filename.replace(/\.webp$/i, '.ogg');
+        const audioPath = path.join(STICKERS_DIR, audioFilename);
+
+        try {
+            audioBuffer = fs.readFileSync(audioPath);
+        } catch (err) {
+            if (err.code === 'ENOENT') {
+                // Si el .ogg fue borrado manualmente, degradar a animado normal sin fallar
+                db.prepare(`
+                    UPDATE stickers SET has_audio = 0, audio_duration = NULL WHERE id = :id
+                `).run({ id: elegido.id });
+                hasAudio = false;
+            } else {
+                throw err;
+            }
+        }
+    }
+
+    return {
+        ...elegido,
+        has_audio: hasAudio ? 1 : 0,
+        buffer,
+        audioBuffer
+    };
+}
 
 export function contarStickers() {
     const ahora = Date.now();
@@ -143,7 +220,7 @@ export function contarStickers() {
 
     cacheConteo = {
         valor: total,
-        expira: ahora + 60 * 1000 // Guarda el resultado por 15 segundos
+        expira: ahora + 60 * 1000 // Guarda el resultado por 60 segundos
     };
 
     return total;

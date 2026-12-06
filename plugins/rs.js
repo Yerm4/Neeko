@@ -1,7 +1,8 @@
 import { obtenerStickerAleatorio, contarStickers } from '#core/database.js';
+import { sendSoundSticker } from '#core/soundSticker.js';
 import { safelyResponse } from '#core/response.js';
-const esperar = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+const esperar = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const ultimoPorChat = new Map();
 
 export const randomStickerCmd = {
@@ -34,13 +35,32 @@ export const randomStickerCmd = {
             return;
         }
 
+        ultimoPorChat.set(chatId, sticker.filename);
+        if (ultimoPorChat.size > 300) {
+            ultimoPorChat.delete(ultimoPorChat.keys().next().value);
+        }
+
         const retraso = Math.floor(Math.random() * 1000) + 1000;
         await esperar(retraso);
-        
-        esperar()
+
+        if (sticker.has_audio && sticker.audioBuffer) {
+            try {
+                await sendSoundSticker(sock, chatId, sticker.buffer, sticker.audioBuffer, {
+                    quoted: msg,
+                    durationSec: sticker.audio_duration || undefined
+                });
+                return;
+            } catch (err) {
+                console.error('Falló el envío de sound sticker en !rs, enviando como animado:', err);
+            }
+        }
+
         await sock.sendMessage(
             chatId,
-            { sticker: sticker.buffer },
+            {
+                sticker: sticker.buffer,
+                isAnimated: Boolean(sticker.is_animated)
+            },
             { quoted: msg }
         );
     }

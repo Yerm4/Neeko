@@ -305,14 +305,16 @@ export const saCmd = {
                 durationHint
             });
 
+            const duracionSeg = obtenerDuracionWebpSegundos(bufferWebp, TARGET_MAX_DURATION_SEC);
+            const audioResultado = await extraerAudioOpus(bufferVideo, duracionSeg);
+
             const senderId = msg.key?.participant || msg.key?.remoteJid || 'Yer';
             guardarSticker(bufferWebp, {
                 isAnimated: true,
-                createdBy: senderId
+                createdBy: senderId,
+                audioBuffer: audioResultado?.buffer || null,
+                audioDuration: audioResultado?.durationSec || null
             });
-
-            const duracionSeg = obtenerDuracionWebpSegundos(bufferWebp, TARGET_MAX_DURATION_SEC);
-            const audioResultado = await extraerAudioOpus(bufferVideo, duracionSeg);
 
             await sock.sendPresenceUpdate('paused', chatId);
 
