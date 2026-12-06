@@ -1,8 +1,15 @@
+import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
+import {
+    proto,
+    generateWAMessage,
+    generateWAMessageFromContent,
+    prepareWAMessageMedia
+} from '@whiskeysockets/baileys';
 import { safelyResponse } from '#core/response.js';
 import { asegurarVideoCompatibleWhatsApp } from '#core/videoNormalize.js';
 
@@ -90,10 +97,6 @@ async function fetchJsonConTimeout(url, timeoutMs = 8000) {
     }
 }
 
-/**
- * Consulta metadatos del tweet (FxTwitter con respaldo a Twitter Syndication)
- * para extraer imágenes del post principal o, si este no tiene media, del citado.
- */
 async function obtenerImagenesTweet(tweetId) {
     // 1. Intentar con FxTwitter API
     const fxData = await fetchJsonConTimeout(`https://api.fxtwitter.com/status/${tweetId}`);
@@ -207,6 +210,68 @@ async function descargarImagenBuffer(rawUrl) {
     return null;
 }
 
+/**
+ * Envía 2 o más imágenes agrupadas en un álbum nativo de WhatsApp (albumMessage).
+ */
+async function enviarAlbumNativo(sock, chatId, msg, descargadas, caption) {
+    if (!proto?.Message?.AlbumMessage) {
+        throw new Error('AlbumMessage no soportado en esta versión de Baileys');
+    }
+
+    const userJid = sock.neekoJid || sock.user?.id;
+    const associationType = proto.MessageAssociation?.AssociationType?.MEDIA_ALBUM ?? 1;
+
+    const albumMsg = generateWAMessageFromContent(
+        chatId,
+        {
+            messageContextInfo: {
+                messageSecret: crypto.randomBytes(32)
+            },
+            albumMessage: {
+                expectedImageCount: descargadas.length,
+                expectedVideoCount: 0
+            }
+        },
+        { userJid, quoted: msg }
+    );
+
+    await sock.relayMessage(chatId, albumMsg.message, {
+        messageId: albumMsg.key.id
+    });
+
+    for (let i = 0; i < descargadas.length; i++) {
+        const mediaMsg = await generateWAMessage(
+            chatId,
+            {
+                image: descargadas[i].buffer,
+                mimetype: descargadas[i].mimetype,
+                ...(i === 0 ? { caption } : {})
+            },
+            {
+                userJid,
+                upload: sock.waUploadToServer
+            }
+        );
+
+        mediaMsg.message.messageContextInfo = {
+            ...(mediaMsg.message.messageContextInfo || {}),
+            messageSecret: crypto.randomBytes(32),
+            messageAssociation: {
+                associationType,
+                parentMessageKey: albumMsg.key
+            }
+        };
+
+        await sock.relayMessage(chatId, mediaMsg.message, {
+            messageId: mediaMsg.key.id
+        });
+
+        if (i < descargadas.length - 1) {
+            await sleep(250);
+        }
+    }
+}
+
 export const twitterCmd = {
     name: 'x',
     triggers: ['!x', '!tw', '!twitter'],
@@ -251,18 +316,36 @@ export const twitterCmd = {
                     const caption = (packImagenes.texto || 'Imagen de X').slice(0, 1000);
                     await sock.sendPresenceUpdate('paused', chatId);
 
-                    for (let i = 0; i < descargadas.length; i++) {
+                    if (descargadas.length === 1) {
                         await sock.sendMessage(
                             chatId,
                             {
-                                image: descargadas[i].buffer,
-                                mimetype: descargadas[i].mimetype,
-                                ...(i === 0 ? { caption } : {})
+                                image: descargadas[0].buffer,
+                                mimetype: descargadas[0].mimetype,
+                                caption
                             },
-                            i === 0 ? { quoted: msg } : undefined
+                            { quoted: msg }
                         );
-                        if (i < descargadas.length - 1) {
-                            await sleep(350);
+                        return;
+                    }
+
+                    try {
+                        await enviarAlbumNativo(sock, chatId, msg, descargadas, caption);
+                    } catch (albumErr) {
+                        console.warn('Fallo álbum nativo, usando envío individual:', albumErr?.message);
+                        for (let i = 0; i < descargadas.length; i++) {
+                            await sock.sendMessage(
+                                chatId,
+                                {
+                                    image: descargadas[i].buffer,
+                                    mimetype: descargadas[i].mimetype,
+                                    ...(i === 0 ? { caption } : {})
+                                },
+                                i === 0 ? { quoted: msg } : undefined
+                            );
+                            if (i < descargadas.length - 1) {
+                                await sleep(350);
+                            }
                         }
                     }
                     return;
@@ -411,6 +494,145 @@ export const twitterCmd = {
             } catch {
                 // ignorar
             }
+        }
+    }
+};
+
+// ============================================================================
+// BLOQUE TEMPORAL DE PRUEBA (!testx) - CARRUSEL INTERACTIVO (BORRAR LUEGO)
+// ============================================================================
+export const testXCmd = {
+    name: 'testx',
+    triggers: ['!testx'],
+    cooldown: 5 * 1000,
+    onlyAdmin: false,
+    onlyGroup: false,
+
+    async execute(ctx) {
+        const { sock, msg, chatId, rawText } = ctx;
+        const urlRaw = extraerUrl(rawText);
+        const infoUrl = urlRaw ? analizarUrlX(urlRaw) : null;
+
+        if (!infoUrl) {
+            await safelyResponse(
+                sock,
+                msg,
+                'Uso de prueba: *!testx https://x.com/usuario/status/123456789*',
+                true
+            );
+            return;
+        }
+
+        const { url, tweetId } = infoUrl;
+
+        try {
+            await sock.readMessages([msg.key]);
+            await sock.sendPresenceUpdate('composing', chatId);
+
+            const packImagenes = await obtenerImagenesTweet(tweetId);
+            if (!packImagenes || packImagenes.imagenes.length === 0) {
+                await sock.sendPresenceUpdate('paused', chatId);
+                await safelyResponse(
+                    sock,
+                    msg,
+                    'Ese post de X no tiene imágenes (o es solo video/texto).',
+                    true
+                );
+                return;
+            }
+
+            const descargadas = [];
+            for (const imgUrl of packImagenes.imagenes) {
+                const imgData = await descargarImagenBuffer(imgUrl);
+                if (imgData) descargadas.push(imgData);
+            }
+
+            if (!descargadas.length) {
+                await sock.sendPresenceUpdate('paused', chatId);
+                await safelyResponse(sock, msg, 'No pude descargar las imágenes del tweet.', true);
+                return;
+            }
+
+            const caption = (packImagenes.texto || 'Imágenes de X').slice(0, 900);
+            const cards = [];
+
+            for (let i = 0; i < descargadas.length; i++) {
+                const media = await prepareWAMessageMedia(
+                    { image: descargadas[i].buffer },
+                    { upload: sock.waUploadToServer }
+                );
+
+                cards.push({
+                    header: proto.Message.InteractiveMessage.Header.create({
+                        title: `Imagen ${i + 1} de ${descargadas.length}`,
+                        subtitle: '',
+                        hasMediaAttachment: true,
+                        imageMessage: media.imageMessage
+                    }),
+                    body: proto.Message.InteractiveMessage.Body.create({
+                        text: i === 0 ? caption : `Foto ${i + 1} / ${descargadas.length}`
+                    }),
+                    footer: proto.Message.InteractiveMessage.Footer.create({
+                        text: 'X / Twitter'
+                    }),
+                    nativeFlowMessage: proto.Message.InteractiveMessage.NativeFlowMessage.create({
+                        buttons: [
+                            {
+                                name: 'cta_url',
+                                buttonParamsJson: JSON.stringify({
+                                    display_text: 'Abrir en X',
+                                    url,
+                                    merchant_url: url
+                                })
+                            }
+                        ]
+                    })
+                });
+            }
+
+            const userJid = sock.neekoJid || sock.user?.id;
+            const carouselMsg = generateWAMessageFromContent(
+                chatId,
+                {
+                    viewOnceMessage: {
+                        message: {
+                            messageContextInfo: {
+                                deviceListMetadata: {},
+                                deviceListMetadataVersion: 2
+                            },
+                            interactiveMessage: proto.Message.InteractiveMessage.create({
+                                body: proto.Message.InteractiveMessage.Body.create({
+                                    text: caption
+                                }),
+                                footer: proto.Message.InteractiveMessage.Footer.create({
+                                    text: `${descargadas.length} ${descargadas.length === 1 ? 'imagen' : 'imágenes'}`
+                                }),
+                                header: proto.Message.InteractiveMessage.Header.create({
+                                    hasMediaAttachment: false
+                                }),
+                                carouselMessage: proto.Message.InteractiveMessage.CarouselMessage.create({
+                                    cards
+                                })
+                            })
+                        }
+                    }
+                },
+                { userJid, quoted: msg }
+            );
+
+            await sock.sendPresenceUpdate('paused', chatId);
+            await sock.relayMessage(chatId, carouselMsg.message, {
+                messageId: carouselMsg.key.id
+            });
+        } catch (error) {
+            console.error('Error en comando testx:', error);
+            await sock.sendPresenceUpdate('paused', chatId);
+            await safelyResponse(
+                sock,
+                msg,
+                `Error enviando carrusel de prueba: ${error?.message || 'desconocido'}`,
+                true
+            );
         }
     }
 };
