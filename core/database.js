@@ -40,10 +40,21 @@ export function getBotDb() {
                 created_by TEXT,
                 created_at INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS group_settings (
+                            chat_id TEXT PRIMARY KEY,
+                            welcome INTEGER NOT NULL DEFAULT 0,
+                            goodbye INTEGER NOT NULL DEFAULT 0,
+                            welcome_text TEXT,
+                            goodbye_text TEXT,
+                            kick_text TEXT,
+                            rs_enabled INTEGER NOT NULL DEFAULT 1
+                        );
         `);
 
         const migraciones = [
             'ALTER TABLE group_settings ADD COLUMN kick_text TEXT;',
+			'ALTER TABLE group_settings ADD COLUMN rs_enabled INTEGER NOT NULL DEFAULT 1;',
             'ALTER TABLE stickers ADD COLUMN has_audio INTEGER NOT NULL DEFAULT 0;',
             'ALTER TABLE stickers ADD COLUMN audio_duration REAL;'
         ];
