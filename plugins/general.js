@@ -36,11 +36,13 @@ export const helpCmd = {
 `*General*
 - *!help* — Muestra este menú de ayuda
 - *!info* — Información del bot y creador
+- *!rs* — Envia un sticker random
 - *!s* — Crea un sticker (imagen o video)
 - *!sa* — Crea un sticker con audio (enviar video)
 - *!say* — Repite un mensaje
 - *!ai / !neeko* — Habla con Neeko
 - *!bcv / !tasa* — Consulta la tasa oficial del BCV (dólar y euro)
+- *!pfp / !foto* — Extrae la foto de perfil tuya o de alguien mencionado/citado
 
 *Descargas*
 - *!tt / !tik* — Descarga videos de TikTok

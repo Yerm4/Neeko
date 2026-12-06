@@ -31,6 +31,7 @@ import { neekoCmd } from "./neeko.js";
 import { randomStickerCmd } from "./rs.js"
 import { stickerCmd } from './sticker.js';
 import { bcvCmd } from "./bcv.js"
+import { pfpCmd } from "./pfp.js"
 
 import { randomCmd } from './random.js';
 
@@ -62,7 +63,8 @@ const listCmds = [
     testKickCmd,
     testLlegadaCmd,
     randomStickerCmd,
-    bcvCmd
+    bcvCmd,
+    pfpCmd
 ];
 
 const cmdMap = new Map();
