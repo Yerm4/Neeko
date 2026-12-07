@@ -14,6 +14,7 @@ import { useSQLiteAuthState, closeAuthDb } from '#core/sqliteAuthState.js';
 import { processCmd } from '#plugins/index.js';
 import { registrarEventosGrupo } from '#core/groupEvents.js';
 import { getBotDb, closeBotDb } from '#core/database.js';
+import { registrarSoundStickerEntrante } from '#core/soundSticker.js';
 import {
     iniciarDiagnostico,
     createWaLogger,
@@ -462,6 +463,14 @@ async function startNeeko() {
                     }
 
                     const contenido = extraerContenidoMensaje(unwrapped);
+                    const stickerEntrante =
+                    contenido.lottieStickerMessage?.message?.stickerMessage ||
+                    contenido.stickerMessage;
+                    
+                    if (stickerEntrante?.audioMessage) {
+                        registrarSoundStickerEntrante(msgId, stickerEntrante);
+                    }
+
                     const rawText = (
                         contenido.conversation ||
                         contenido.extendedTextMessage?.text ||

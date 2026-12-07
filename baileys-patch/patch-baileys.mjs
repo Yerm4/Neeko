@@ -205,3 +205,14 @@ patchFile('Signal/libsignal.js', 'NEEKO_SESSION_STABILITY_V2', (src) => {
 
     return out;
 });
+
+// 6. Decodificar campo 26 (AudioMessage) dentro de StickerMessage para robar sound stickers externos
+patchFile('WAProto/index.js', 'NEEKO_SOUND_STICKER_DECODE_V1', (src) => {
+    const stickerDecodeRe = /(m\.(?:accessibilityLabel|isLottie)\s*=\s*[^;]+;\s*break;\s*)(default:\s*r\.skipType\(t\s*&\s*7\);)/;
+    if (!stickerDecodeRe.test(src)) return src;
+
+    return src.replace(
+        stickerDecodeRe,
+        `$1case 26:\n                        // NEEKO_SOUND_STICKER_DECODE_V1\n                        m.audioMessage = Message.AudioMessage.decode(r, r.uint32());\n                        break;\n                    $2`
+    );
+});

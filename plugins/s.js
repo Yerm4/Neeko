@@ -3,25 +3,11 @@ import { downloadMediaMessage } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import { safelyResponse } from '#core/response.js';
 import { getContextInfo, extraerContenidoMensaje } from '#core/helpers.js';
-import { guardarSticker, obtenerAudioStickerPorBuffer } from '#core/database.js';
-import {
-    DEFAULT_PACK_NAME,
-    construirExifWhatsApp,
-    inyectarExifDirecto,
-    esWebpAnimado
-} from '#core/stickerExif.js';
-import { sendSoundSticker } from '#core/soundSticker.js';
+import { guardarSticker } from '#core/database.js';
+import { DEFAULT_PACK_NAME } from '#core/stickerExif.js';
+import { obtenerStickerCitado, robarSticker } from '#core/steal.js';
 
 const MAX_VIDEO_DURATION_SEC = 10;
-
-function extraerStickerMessage(mensajeObj) {
-    const contenido = extraerContenidoMensaje(mensajeObj);
-    return (
-        contenido.stickerMessage ||
-        contenido.lottieStickerMessage?.message?.stickerMessage ||
-        null
-    );
-}
 
 function convertirStickerWorker(bufferMedia, esVideo = false, metadata = {}) {
     return new Promise((resolve, reject) => {
@@ -98,6 +84,15 @@ export const stickerCmd = {
             mensajePropio.imageMessage || mensajePropio.videoMessage
         );
 
+        // Si responde a un sticker, delegar el robo unificado a core/steal.js
+        if (!tieneMedioPropio) {
+            const stickerCitadoInfo = obtenerStickerCitado(msg);
+            if (stickerCitadoInfo) {
+                await robarSticker(ctx, stickerCitadoInfo);
+                return;
+            }
+        }
+
         const ctxInfo = getContextInfo(msg);
         const mensajeCitado = ctxInfo?.quotedMessage;
         const usarCitado = !tieneMedioPropio && Boolean(mensajeCitado);
@@ -107,9 +102,8 @@ export const stickerCmd = {
 
         const tieneImagen = Boolean(mensajeObjetivo.imageMessage);
         const tieneVideo = Boolean(mensajeObjetivo.videoMessage);
-        const stickerCitado = usarCitado ? extraerStickerMessage(mensajeCitado) : null;
 
-        if (!tieneImagen && !tieneVideo && !stickerCitado) {
+        if (!tieneImagen && !tieneVideo) {
             await safelyResponse(
                 sock,
                 msg,
@@ -131,9 +125,7 @@ export const stickerCmd = {
                         id: ctxInfo.stanzaId,
                         participant: ctxInfo.participant
                     },
-                    message: stickerCitado
-                        ? { ...mensajeCitado, stickerMessage: stickerCitado }
-                        : mensajeCitado
+                    message: mensajeCitado
                 }
                 : msg;
 
@@ -156,49 +148,6 @@ export const stickerCmd = {
             const authorName = `User: ${rawPushName || fallbackId || 'Usuario'}`;
             const senderId = msg.key?.participant || msg.key?.remoteJid || 'Yer';
 
-            // Caso 1: Respondió a un sticker existente -> re-etiquetar y guardar en BD
-            if (stickerCitado) {
-                const audioPrevio = obtenerAudioStickerPorBuffer(bufferMedia);
-                const esAnimado = Boolean(
-                    stickerCitado.isAnimated ||
-                    stickerCitado.isLottie ||
-                    esWebpAnimado(bufferMedia) ||
-                    audioPrevio
-                );
-
-                const exifData = construirExifWhatsApp(packName, authorName);
-                const bufferReetiquetado = inyectarExifDirecto(bufferMedia, exifData);
-
-                guardarSticker(bufferReetiquetado, {
-                    isAnimated: esAnimado,
-                    createdBy: senderId,
-                    audioBuffer: audioPrevio?.audioBuffer || null,
-                    audioDuration: audioPrevio?.audioDuration || null
-                });
-
-                await sock.sendPresenceUpdate('paused', chatId);
-
-                if (audioPrevio?.audioBuffer) {
-                    try {
-                        await sendSoundSticker(sock, chatId, bufferReetiquetado, audioPrevio.audioBuffer, {
-                            quoted: msg,
-                            durationSec: audioPrevio.audioDuration || undefined
-                        });
-                        return;
-                    } catch (err) {
-                        console.error('Falló envío de sound sticker re-etiquetado, enviando como animado:', err);
-                    }
-                }
-
-                await sock.sendMessage(
-                    chatId,
-                    { sticker: bufferReetiquetado, isAnimated: esAnimado },
-                    { quoted: msg }
-                );
-                return;
-            }
-
-            // Caso 2: Imagen o video -> convertir y guardar
             const durationHint = Number(mensajeObjetivo.videoMessage?.seconds) || undefined;
 
             const { bufferWebp } = await convertirStickerWorker(bufferMedia, tieneVideo, {
@@ -226,9 +175,7 @@ export const stickerCmd = {
             const msgError = error?.message || '';
             const motivo = msgError.startsWith('STICKER_MUY_PESADO:')
                 ? msgError.replace('STICKER_MUY_PESADO:', '')
-                : stickerCitado
-                    ? 'No pude guardar o re-etiquetar ese sticker.'
-                    : `No pude convertir ese ${tieneVideo ? 'video' : 'archivo'}`;
+                : `No pude convertir ese ${tieneVideo ? 'video' : 'archivo'}`;
 
             await safelyResponse(sock, msg, motivo, true);
         }

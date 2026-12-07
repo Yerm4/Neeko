@@ -12,5 +12,4 @@ cosasporhacer.txt
 *.sqlite
 *.sqlite3
 copy/
-data/stickers/
-
+data/

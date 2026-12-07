@@ -5,9 +5,10 @@ import path from 'path';
 import { downloadMediaMessage } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import { safelyResponse } from '#core/response.js';
-import { getContextInfo } from '#core/helpers.js';
+import { getContextInfo, extraerContenidoMensaje } from '#core/helpers.js';
 import { sendSoundSticker } from '#core/soundSticker.js';
 import { guardarSticker } from '#core/database.js';
+import { obtenerStickerCitado, robarSticker } from '#core/steal.js';
 
 const MAX_AUDIO_BYTES = 950 * 1024;
 const TARGET_MAX_DURATION_SEC = 10;
@@ -246,19 +247,30 @@ export const saCmd = {
     async execute(ctx) {
         const { sock, msg, chatId } = ctx;
 
-        const mensajePropio = msg.message || {};
+        const mensajePropio = extraerContenidoMensaje(msg.message || {});
         const tieneVideoPropio = Boolean(mensajePropio.videoMessage);
+
+        // Si responde a un sticker (con o sin audio), delegar el robo unificado a core/steal.js
+        if (!tieneVideoPropio) {
+            const stickerCitadoInfo = obtenerStickerCitado(msg);
+            if (stickerCitadoInfo) {
+                await robarSticker(ctx, stickerCitadoInfo);
+                return;
+            }
+        }
 
         const ctxInfo = getContextInfo(msg);
         const mensajeCitado = ctxInfo?.quotedMessage;
         const usarCitado = !tieneVideoPropio && Boolean(mensajeCitado);
-        const mensajeObjetivo = usarCitado ? mensajeCitado : mensajePropio;
+        const mensajeObjetivo = usarCitado
+            ? extraerContenidoMensaje(mensajeCitado)
+            : mensajePropio;
 
         if (!mensajeObjetivo.videoMessage) {
             await safelyResponse(
                 sock,
                 msg,
-                'Envía un video con *!sa* o responde a un video con *!sa*.',
+                'Envía un video con *!sa*, o responde a un video o sticker con *!sa*.',
                 true
             );
             return;

@@ -31,7 +31,7 @@ import { twitterCmd } from './twitter.js';
 import { fbCmd } from './fb.js';
 import { neekoCmd } from './neeko.js';
 import { randomStickerCmd } from './rs.js';
-import { stickerCmd } from './sticker.js';
+import { stickerCmd } from './s.js';
 import { bcvCmd } from './bcv.js';
 import { pfpCmd } from './pfp.js';
 import { toImgCmd } from './toimg.js'
