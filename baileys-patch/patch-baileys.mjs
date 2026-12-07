@@ -208,11 +208,17 @@ patchFile('Signal/libsignal.js', 'NEEKO_SESSION_STABILITY_V2', (src) => {
 
 // 6. Decodificar campo 26 (AudioMessage) dentro de StickerMessage para robar sound stickers externos
 patchFile('../WAProto/index.js', 'NEEKO_SOUND_STICKER_DECODE_V1', (src) => {
-    const stickerDecodeRe = /(StickerMessage\.decode\s*=\s*function\s+decode\([\s\S]*?)(default:\s*r\.skipType\(t\s*&\s*7\);)/;
-    if (!stickerDecodeRe.test(src)) return src;
+    const stickerDecodeRe = /(StickerMessage\.decode\s*=\s*function\s+decode\([\s\S]*?\b(\w+)\s*=\s*new\s+(?:[\w$.]+\.)?StickerMessage\(\)[\s\S]*?)(default:\s*(\w+)\.skipType\((\w+)\s*&\s*7\);)/;
+    const match = src.match(stickerDecodeRe);
+    if (!match) return src;
 
-    return src.replace(
-        stickerDecodeRe,
-        `$1case 26:\n                        // NEEKO_SOUND_STICKER_DECODE_V1\n                        m.audioMessage = $root.proto.Message.AudioMessage.decode(r, r.uint32());\n                        break;\n                    $2`
-    );
+    const [, beforeDefault, msgVar, defaultClause, readerVar] = match;
+    const replacement =
+        `${beforeDefault}case 26:\n` +
+        `                        // NEEKO_SOUND_STICKER_DECODE_V1\n` +
+        `                        ${msgVar}.audioMessage = $root.proto.Message.AudioMessage.decode(${readerVar}, ${readerVar}.uint32());\n` +
+        `                        break;\n` +
+        `                    ${defaultClause}`;
+
+    return src.replace(stickerDecodeRe, () => replacement);
 });
