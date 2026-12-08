@@ -1,4 +1,4 @@
-import { downloadMediaMessage, jidNormalizedUser } from '@whiskeysockets/baileys';
+/*import { downloadMediaMessage, jidNormalizedUser } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import { safelyResponse } from '#core/response.js';
 import { getContextInfo } from '#core/helpers.js';
@@ -181,3 +181,4 @@ export const viewCmd = {
         }
     }
 }
+*/

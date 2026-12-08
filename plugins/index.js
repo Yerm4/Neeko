@@ -37,7 +37,6 @@ import { bcvCmd } from './bcv.js';
 import { pfpCmd } from './pfp.js';
 import { toImgCmd } from './toimg.js';
 import { toVidCmd } from './tovid.js';
-import { viewCmd } from './view.js'
 
 import { randomCmd } from './random.js';
 
@@ -75,8 +74,7 @@ const listCmds = [
     bcvCmd,
     pfpCmd,
     toImgCmd,
-    toVidCmd,
-    viewCmd
+    toVidCmd
 ];
 
 const cmdMap = new Map();
