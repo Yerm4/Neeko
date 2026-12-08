@@ -135,7 +135,7 @@ export const viewCmd = {
                     key: {
                         remoteJid: chatId,
                         fromMe: isFromMe,
-                        id: ctxInfo.stanzaId,
+                        i[Bd: ctxInfo.stanzaId,
                         participant: ctxInfo.participant
                     },
                     message: candidato.contenido
@@ -180,4 +180,4 @@ export const viewCmd = {
             );
         }
     }
-};
+}
