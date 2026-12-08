@@ -42,7 +42,8 @@ export const helpCmd = {
 - *!sa* — Crea un sticker con audio (enviar video)
 - *!say* — Repite un mensaje
 - *!ai / !neeko* — Habla con Neeko
-- *!bcv / !tasa* — Consulta la tasa oficial del BCV (dólar y euro)
+- *!toimg* — Convierte sticker en imagen
+- *!tovid* — Convierte sticker en video
 - *!pfp / !foto* — Extrae la foto de perfil tuya o de alguien mencionado/citado
 
 *Descargas*
