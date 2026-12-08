@@ -13,3 +13,4 @@ cosasporhacer.txt
 *.sqlite3
 copy/
 data/
+*.bak
