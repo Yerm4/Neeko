@@ -23,3 +23,6 @@
     "#plugins/*": "./plugins/*"
   }
 }
+npm view @whiskeysockets/baileys dist-tags --json
+npm pkg set dependencies.@whiskeysockets/baileys="^7.0.0"
+npm install

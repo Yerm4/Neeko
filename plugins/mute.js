@@ -1,6 +1,10 @@
 import { jidNormalizedUser } from '@whiskeysockets/baileys';
 import { safelyResponse } from '#core/response.js';
-import { getContextInfo } from '#core/helpers.js';
+import {
+    getContextInfo,
+    registrarMapeoLidPn,
+    obtenerVariantesUsuario
+} from '#core/helpers.js';
 import { SETTINGS } from '#config/settings.js';
 import {
     muteUser,
@@ -8,9 +12,9 @@ import {
     getMutedList
 } from '#core/mute.js';
 
-const DEFAULT_MUTE_MS = 10 * 60 * 1000; // 10 minutos
-const MAX_MUTE_MS = 30 * 60 * 1000;     // 30 minutos máximo
-const MIN_MUTE_MS = 10 * 1000;          // 10 segundos mínimo
+const DEFAULT_MUTE_MS = 10 * 60 * 1000;
+const MAX_MUTE_MS = 30 * 60 * 1000;
+const MIN_MUTE_MS = 10 * 1000;
 
 const MULTIPLICADORES_MS = {
     s: 1000,
@@ -28,7 +32,6 @@ const MULTIPLICADORES_MS = {
 };
 
 function parsearDuracionMute(rawText) {
-    // Ignorar el comando y cualquier token de mención (@12345)
     const tokens = rawText
         .trim()
         .split(/\s+/)
@@ -42,7 +45,6 @@ function parsearDuracionMute(rawText) {
         const cantidad = Number.parseFloat(match[1].replace(',', '.'));
         if (!Number.isFinite(cantidad) || cantidad <= 0) continue;
 
-        // Si pone solo un número sin letra (ej. "!mute @user 15"), se interpreta como minutos
         const unidad = match[2] || 'm';
         const mult = MULTIPLICADORES_MS[unidad] || MULTIPLICADORES_MS.m;
         const msSolicitados = Math.round(cantidad * mult);
@@ -80,18 +82,32 @@ function extraerObjetivoRaw(msg) {
 async function resolverParticipanteGrupo(sock, chatId, targetNorm) {
     const meta = await sock.groupMetadata(chatId);
     const participantes = meta?.participants || [];
+    const targetVariantes = await obtenerVariantesUsuario(sock, targetNorm);
 
     for (const p of participantes) {
         if (!p?.id) continue;
-        const variantes = [p.id, p.lid, p.phoneNumber]
+        if (p.lid && p.phoneNumber) registrarMapeoLidPn(p.lid, p.phoneNumber);
+        else if (p.id && p.phoneNumber) registrarMapeoLidPn(p.id, p.phoneNumber);
+        else if (p.id && p.lid) registrarMapeoLidPn(p.lid, p.id);
+
+        const variantesSet = new Set(
+            [p.id, p.lid, p.phoneNumber, ...targetVariantes.jids]
+                .filter(Boolean)
+                .map((jid) => jidNormalizedUser(jid))
+        );
+
+        const variantesParticipante = [p.id, p.lid, p.phoneNumber]
             .filter(Boolean)
             .map((jid) => jidNormalizedUser(jid));
 
-        if (variantes.includes(targetNorm)) {
+        if (variantesParticipante.some((v) => targetVariantes.jids.has(v))) {
+            const extra = await obtenerVariantesUsuario(sock, p.id, p.phoneNumber || p.lid);
+            for (const v of extra.jids) variantesSet.add(v);
+
             return {
                 participante: p,
                 canonicalId: jidNormalizedUser(p.id),
-                variantes
+                variantes: [...variantesSet]
             };
         }
     }
@@ -130,15 +146,30 @@ export const muteCmd = {
 
             const { participante, canonicalId, variantes } = resuelto;
 
-            // Evitar silenciar a la propia Neeko
-            const neekoIds = new Set([sock.neekoJid, sock.neekoLid].filter(Boolean));
+            const neekoIds = new Set(
+                [
+                    ...(sock.neekoIds || []),
+                    sock.neekoJid,
+                    sock.neekoLid,
+                    sock.user?.id,
+                    sock.user?.lid,
+                    sock.user?.phoneNumber
+                ]
+                    .filter(Boolean)
+                    .map(jidNormalizedUser)
+            );
             if (variantes.some((jid) => neekoIds.has(jid))) {
                 await safelyResponse(sock, msg, 'Neeko no se va a silenciar a sí misma.', true);
                 return;
             }
 
-            // Evitar silenciar a admins del grupo o dueños del bot
-            const owners = new Set((SETTINGS.adminJids || []).map((jid) => jidNormalizedUser(jid)));
+            const owners = new Set();
+            for (const ownerRaw of SETTINGS.adminJids || []) {
+                if (!ownerRaw) continue;
+                const ownerVars = await obtenerVariantesUsuario(sock, ownerRaw);
+                for (const v of ownerVars.jids) owners.add(v);
+            }
+
             if (
                 participante.admin === 'admin' ||
                 participante.admin === 'superadmin' ||
@@ -149,7 +180,7 @@ export const muteCmd = {
             }
 
             const { durationMs, fueLimitado } = parsearDuracionMute(rawText);
-            const mutedBy = msg.key?.participant || msg.participant || null;
+            const mutedBy = ctx.senderIdentities?.pn || ctx.senderId || msg.key?.participant || null;
 
             muteUser(chatId, variantes, canonicalId, durationMs, mutedBy);
 
@@ -194,7 +225,8 @@ export const unmuteCmd = {
 
         try {
             const resuelto = await resolverParticipanteGrupo(sock, chatId, targetNorm);
-            const variantes = resuelto ? resuelto.variantes : [targetNorm];
+            const targetVars = await obtenerVariantesUsuario(sock, targetNorm);
+            const variantes = resuelto ? resuelto.variantes : [...targetVars.jids];
             const canonicalId = resuelto ? resuelto.canonicalId : targetNorm;
 
             const quitado = unmuteUser(chatId, variantes);

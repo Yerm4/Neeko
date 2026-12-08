@@ -3,7 +3,7 @@ import { promisify } from 'node:util';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import { downloadMediaMessage } from '@whiskeysockets/baileys';
+import { downloadMediaMessage, jidNormalizedUser } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import WebP from 'node-webpmux';
 import { safelyResponse } from '#core/response.js';
@@ -52,10 +52,23 @@ export const toImgCmd = {
             await sock.readMessages([msg.key]);
             await sock.sendPresenceUpdate('composing', chatId);
 
+            const quotedParticipant = ctxInfo.participant ? jidNormalizedUser(ctxInfo.participant) : '';
+            const selfIds = new Set(
+                [
+                    ...(sock.neekoIds || []),
+                    sock.neekoJid,
+                    sock.neekoLid,
+                    sock.user?.id ? jidNormalizedUser(sock.user.id) : null,
+                    sock.user?.lid ? jidNormalizedUser(sock.user.lid) : null,
+                    sock.user?.phoneNumber ? jidNormalizedUser(sock.user.phoneNumber) : null
+                ].filter(Boolean)
+            );
+            const isFromMe = Boolean(quotedParticipant && selfIds.has(quotedParticipant));
+
             const msgParaDescargar = {
                 key: {
                     remoteJid: chatId,
-                    fromMe: false,
+                    fromMe: isFromMe,
                     id: ctxInfo.stanzaId,
                     participant: ctxInfo.participant
                 },
@@ -75,7 +88,6 @@ export const toImgCmd = {
             await fs.writeFile(webpPath, webpBuffer);
             let rutaEntradaFfmpeg = webpPath;
 
-            // Si es animado, extraer el primer fotograma con node-webpmux antes de pasarlo a ffmpeg
             if (esWebpAnimado(webpBuffer) || stickerCitado.isAnimated) {
                 try {
                     const img = new WebP.Image();

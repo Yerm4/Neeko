@@ -217,7 +217,7 @@ async function enviarAlbumNativo(sock, chatId, msg, descargadas, caption) {
         throw new Error('AlbumMessage no soportado en esta versión de Baileys');
     }
 
-    const userJid = sock.neekoJid || sock.user?.id;
+    const userJid = sock.neekoJid || sock.neekoLid || sock.user?.id;
     const associationType = proto.MessageAssociation?.AssociationType?.MEDIA_ALBUM ?? 1;
 
     const albumMsg = generateWAMessageFromContent(
@@ -248,7 +248,8 @@ async function enviarAlbumNativo(sock, chatId, msg, descargadas, caption) {
             },
             {
                 userJid,
-                upload: sock.waUploadToServer
+                upload: sock.waUploadToServer,
+                options: { mediaUploadTimeoutMs: 120_000 }
             }
         );
 
@@ -323,7 +324,10 @@ export const twitterCmd = {
                                 mimetype: descargadas[0].mimetype,
                                 caption
                             },
-                            { quoted: msg }
+                            {
+                                quoted: msg,
+                                mediaUploadTimeoutMs: 120_000
+                            }
                         );
                         return;
                     }
@@ -340,7 +344,10 @@ export const twitterCmd = {
                                     mimetype: descargadas[i].mimetype,
                                     ...(i === 0 ? { caption } : {})
                                 },
-                                i === 0 ? { quoted: msg } : undefined
+                                {
+                                    ...(i === 0 ? { quoted: msg } : {}),
+                                    mediaUploadTimeoutMs: 120_000
+                                }
                             );
                             if (i < descargadas.length - 1) {
                                 await sleep(350);
@@ -471,7 +478,10 @@ export const twitterCmd = {
                     gifPlayback: esGif,
                     caption: titulo
                 },
-                { quoted: msg }
+                {
+                    quoted: msg,
+                    mediaUploadTimeoutMs: 180_000
+                }
             );
         } catch (error) {
             console.error('Error en comando x:', error?.stderr || error);

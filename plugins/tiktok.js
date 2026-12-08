@@ -169,7 +169,10 @@ export const tiktokCmd = {
                     mimetype: 'video/mp4',
                     caption: titulo
                 },
-                { quoted: msg }
+                {
+                    quoted: msg,
+                    mediaUploadTimeoutMs: 180_000
+                }
             );
         } catch (error) {
             const stderrTexto = String(error?.stderr || '');

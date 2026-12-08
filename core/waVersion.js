@@ -3,16 +3,20 @@ import {
     fetchLatestBaileysVersion
 } from '@whiskeysockets/baileys';
 
-const CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 horas
-const REJECT_COOLDOWN_MS = 60 * 1000;    // 1 minuto mínimo entre refrescos por 405
-const LOOKUP_TIMEOUT_MS = 10 * 1000;     // 10 segundos máximo por consulta
+const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const REJECT_COOLDOWN_MS = 60 * 1000;
+const LOOKUP_TIMEOUT_MS = 10 * 1000;
 
-let cached = null; // { version: number[], source: string, isLatest: boolean, expiresAt: number }
+let cached = null;
 let inFlight = null;
 let lastRejectionRefresh = 0;
 
 function isValidVersion(v) {
-    return Array.isArray(v) && v.length === 3 && v.every((n) => Number.isInteger(n) && n > 0);
+    if (!Array.isArray(v) || v.length !== 3) return false;
+    if (!v.every((n) => Number.isInteger(n) && n > 0)) return false;
+    // Evitar versiones heredadas de la rama 6.x (2.24xx / 2.25xx)
+    if (v[0] === 2 && v[1] < 3000) return false;
+    return true;
 }
 
 async function fetchDirectSwRevision(signal) {
@@ -47,7 +51,6 @@ async function fetchLiveWithTimeout() {
             return { version: res.version, source: 'wa-web-live', isLatest: true };
         }
 
-        // Si Baileys devolvió el fallback viejo (isLatest: false), consultamos sw.js directamente
         const directVersion = await fetchDirectSwRevision(controller.signal);
         if (isValidVersion(directVersion)) {
             return { version: directVersion, source: 'wa-web-direct', isLatest: true };
@@ -71,7 +74,6 @@ async function performLookup() {
     try {
         const repo = await fetchLatestBaileysVersion();
         if (isValidVersion(repo?.version)) {
-            // No se cachea para volver a intentar la versión en vivo en la siguiente reconexión
             return { version: repo.version, source: 'baileys-repo', isLatest: false };
         }
     } catch (err) {

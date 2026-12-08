@@ -169,7 +169,10 @@ export const ytmp3Cmd = {
                     ptt: false,
                     fileName: nombreArchivo
                 },
-                { quoted: msg }
+                {
+                    quoted: msg,
+                    mediaUploadTimeoutMs: 120_000
+                }
             );
         } catch (error) {
             console.error('Error en comando ytmp3:', error?.stderr || error);

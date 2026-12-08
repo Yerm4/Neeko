@@ -1,4 +1,4 @@
-/*import { downloadMediaMessage } from '@whiskeysockets/baileys';
+/*import { downloadMediaMessage, jidNormalizedUser } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import { safelyResponse } from '#core/response.js';
 import { getContextInfo } from '#core/helpers.js';
@@ -54,7 +54,7 @@ function extraerMedioDescargable(message) {
 export const viewCmd = {
     name: 'view',
     triggers: ['!view', '!ver', '!vv'],
-: 4 * 1000,
+    cooldown: 4 * 1000,
     onlyAdmin: false,
     onlyGroup: false,
 
@@ -113,6 +113,19 @@ export const viewCmd = {
             await sock.readMessages([msg.key]);
             await sock.sendPresenceUpdate('composing', chatId);
 
+            const quotedParticipant = ctxInfo.participant ? jidNormalizedUser(ctxInfo.participant) : '';
+            const selfIds = new Set(
+                [
+                    ...(sock.neekoIds || []),
+                    sock.neekoJid,
+                    sock.neekoLid,
+                    sock.user?.id ? jidNormalizedUser(sock.user.id) : null,
+                    sock.user?.lid ? jidNormalizedUser(sock.user.lid) : null,
+                    sock.user?.phoneNumber ? jidNormalizedUser(sock.user.phoneNumber) : null
+                ].filter(Boolean)
+            );
+            const isFromMe = Boolean(quotedParticipant && selfIds.has(quotedParticipant));
+
             const msgParaDescargar = msgOriginalCacheado
                 ? {
                     ...msgOriginalCacheado,
@@ -121,7 +134,7 @@ export const viewCmd = {
                 : {
                     key: {
                         remoteJid: chatId,
-                        fromMe: false,
+                        fromMe: isFromMe,
                         id: ctxInfo.stanzaId,
                         participant: ctxInfo.participant
                     },

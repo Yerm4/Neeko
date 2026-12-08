@@ -1,6 +1,10 @@
 import { jidNormalizedUser } from '@whiskeysockets/baileys';
 import { safelyResponse } from '#core/response.js';
-import { normalizarDestino } from '#core/helpers.js';
+import {
+    normalizarDestino,
+    obtenerVariantesUsuario,
+    registrarMapeoLidPn
+} from '#core/helpers.js';
 import { isNeekoAdmin } from '#core/permisos.js';
 
 const ADD_TIMEOUT_MS = 20 * 1000;
@@ -54,10 +58,17 @@ export const addCmd = {
         }
 
         try {
+            const variantesObjetivo = await obtenerVariantesUsuario(sock, objetivo);
             const meta = await sock.groupMetadata(chatId).catch(() => null);
             const yaEsta = (meta?.participants || []).some((p) => {
-                const candidatos = [p?.id, p?.phoneNumber].filter(Boolean).map(jidNormalizedUser);
-                return candidatos.includes(objetivo);
+                if (p?.lid && p?.phoneNumber) registrarMapeoLidPn(p.lid, p.phoneNumber);
+                else if (p?.id && p?.phoneNumber) registrarMapeoLidPn(p.id, p.phoneNumber);
+                else if (p?.id && p?.lid) registrarMapeoLidPn(p.lid, p.id);
+
+                const candidatos = [p?.id, p?.phoneNumber, p?.lid]
+                    .filter(Boolean)
+                    .map(jidNormalizedUser);
+                return candidatos.some((jid) => variantesObjetivo.jids.has(jid));
             });
 
             if (yaEsta) {

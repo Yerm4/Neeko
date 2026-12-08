@@ -176,7 +176,10 @@ export const ytmp4Cmd = {
                     mimetype: 'video/mp4',
                     caption: titulo
                 },
-                { quoted: msg }
+                {
+                    quoted: msg,
+                    mediaUploadTimeoutMs: 240_000
+                }
             );
         } catch (error) {
             console.error('Error en comando ytmp4:', error?.stderr || error);

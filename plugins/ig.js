@@ -192,7 +192,10 @@ export const igCmd = {
                     mimetype: 'video/mp4',
                     caption: titulo
                 },
-                { quoted: msg }
+                {
+                    quoted: msg,
+                    mediaUploadTimeoutMs: 180_000
+                }
             );
         } catch (error) {
             console.error('Error en comando ig:', error?.stderr || error);
