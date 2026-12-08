@@ -5,13 +5,22 @@ let sharedDb = null;
 const MAX_CLOSED_SESSIONS = 3;
 
 function pruneBloatedSessions(value) {
-    if (!value || typeof value !== 'object' || !value._sessions) {
+    if (
+        !value ||
+        typeof value !== 'object' ||
+        Buffer.isBuffer(value) ||
+        ArrayBuffer.isView(value) ||
+        !value._sessions ||
+        typeof value._sessions !== 'object'
+    ) {
         return value;
     }
+
     const entries = Object.entries(value._sessions);
     if (entries.length <= MAX_CLOSED_SESSIONS + 1) {
         return value;
     }
+
     const open = [];
     const closed = [];
     for (const [k, session] of entries) {
@@ -22,9 +31,20 @@ function pruneBloatedSessions(value) {
             closed.push([k, session, closedAt]);
         }
     }
+
     closed.sort((a, b) => b[2] - a[2]);
     const kept = [...open, ...closed.slice(0, MAX_CLOSED_SESSIONS).map(([k, s]) => [k, s])];
     value._sessions = Object.fromEntries(kept);
+    return value;
+}
+
+function hydrateKeyValue(type, rawJson) {
+    let value = JSON.parse(rawJson, BufferJSON.reviver);
+    if (type === 'app-state-sync-key' && value) {
+        value = proto.Message.AppStateSyncKeyData.create(value);
+    } else if (type === 'session' && value) {
+        value = pruneBloatedSessions(value);
+    }
     return value;
 }
 
@@ -77,6 +97,25 @@ export async function useSQLiteAuthState(dbPath = 'sesion_whatsapp.db', sessionN
         DELETE FROM auth_keys
         WHERE session_id = :session_id AND category = :category AND key_id = :key_id
     `);
+    const stmtListIds = db.prepare(`
+        SELECT key_id FROM auth_keys
+        WHERE session_id = :session_id AND category = :category
+    `);
+    const stmtListAll = db.prepare(`
+        SELECT key_id, data FROM auth_keys
+        WHERE session_id = :session_id AND category = :category
+    `);
+    const stmtClearSession = db.prepare(`
+        DELETE FROM auth_keys WHERE session_id = :session_id
+    `);
+
+    // Mutex asíncrono para evitar transacciones solapadas en SQLite
+    let writeQueue = Promise.resolve();
+    const withWriteLock = (fn) => {
+        const next = writeQueue.catch(() => {}).then(fn);
+        writeQueue = next.then(() => {}, () => {});
+        return next;
+    };
 
     const row = stmtGetCreds.get({ session_id: sessionName });
     const creds = row
@@ -92,6 +131,41 @@ export async function useSQLiteAuthState(dbPath = 'sesion_whatsapp.db', sessionN
         });
     };
 
+    const applySetSync = (data) => {
+        db.exec('BEGIN IMMEDIATE');
+        try {
+            for (const category of Object.keys(data)) {
+                const categoryMap = data[category];
+                if (!categoryMap || typeof categoryMap !== 'object') continue;
+                for (const id of Object.keys(categoryMap)) {
+                    let value = categoryMap[id];
+                    if (value) {
+                        if (category === 'session') {
+                            value = pruneBloatedSessions(value);
+                        }
+                        const serialized = JSON.stringify(value, BufferJSON.replacer);
+                        stmtSetKey.run({
+                            session_id: sessionName,
+                            category,
+                            key_id: id,
+                            data: serialized
+                        });
+                    } else {
+                        stmtDelKey.run({
+                            session_id: sessionName,
+                            category,
+                            key_id: id
+                        });
+                    }
+                }
+            }
+            db.exec('COMMIT');
+        } catch (err) {
+            db.exec('ROLLBACK');
+            throw err;
+        }
+    };
+
     const keys = {
         get: async (type, ids) => {
             const data = {};
@@ -105,48 +179,60 @@ export async function useSQLiteAuthState(dbPath = 'sesion_whatsapp.db', sessionN
                     data[id] = null;
                     continue;
                 }
-                let value = JSON.parse(res.data, BufferJSON.reviver);
-                if (type === 'app-state-sync-key' && value) {
-                    value = proto.Message.AppStateSyncKeyData.fromObject(value);
-                } else if (type === 'session' && value) {
-                    value = pruneBloatedSessions(value);
-                }
-                data[id] = value;
+                data[id] = hydrateKeyValue(type, res.data);
             }
             return data;
         },
+
         set: async (data) => {
-            db.exec('BEGIN IMMEDIATE');
-            try {
-                for (const category of Object.keys(data)) {
-                    const categoryMap = data[category];
-                    for (const id of Object.keys(categoryMap)) {
-                        let value = categoryMap[id];
-                        if (value) {
-                            if (category === 'session') {
-                                value = pruneBloatedSessions(value);
-                            }
-                            const serialized = JSON.stringify(value, BufferJSON.replacer);
-                            stmtSetKey.run({
-                                session_id: sessionName,
-                                category,
-                                key_id: id,
-                                data: serialized
-                            });
-                        } else {
-                            stmtDelKey.run({
-                                session_id: sessionName,
-                                category,
-                                key_id: id
-                            });
-                        }
-                    }
-                }
-                db.exec('COMMIT');
-            } catch (err) {
-                db.exec('ROLLBACK');
-                throw err;
+            return withWriteLock(() => {
+                applySetSync(data);
+            });
+        },
+
+        listIds: async (type) => {
+            const rows = stmtListIds.all({
+                session_id: sessionName,
+                category: type
+            });
+            return rows.map((r) => r.key_id);
+        },
+
+        list: async (type) => {
+            const rows = stmtListAll.all({
+                session_id: sessionName,
+                category: type
+            });
+            const result = {};
+            for (const r of rows) {
+                result[r.key_id] = hydrateKeyValue(type, r.data);
             }
+            return result;
+        },
+
+        clear: async () => {
+            return withWriteLock(() => {
+                db.exec('BEGIN IMMEDIATE');
+                try {
+                    stmtClearSession.run({ session_id: sessionName });
+                    db.exec('COMMIT');
+                } catch (err) {
+                    db.exec('ROLLBACK');
+                    throw err;
+                }
+            });
+        },
+
+        transactWith: async (work) => {
+            return withWriteLock(async () => {
+                return await work(keys);
+            });
+        },
+
+        transaction: async (work) => {
+            return withWriteLock(async () => {
+                return await work(keys);
+            });
         }
     };
 

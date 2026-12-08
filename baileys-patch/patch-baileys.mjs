@@ -1,224 +1,129 @@
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const baseDir = resolve('node_modules/@whiskeysockets/baileys/lib');
+function resolveFirstExisting(candidates) {
+    for (const candidate of candidates) {
+        if (candidate && existsSync(candidate)) {
+            return candidate;
+        }
+    }
+    return null;
+}
 
-function patchFile(relPath, marker, transformFn) {
-    const fullPath = resolve(baseDir, relPath);
-    if (!existsSync(fullPath)) {
-        console.warn(`[patch-baileys] No encontrado: ${relPath}`);
+function patchAbsoluteFile(fullPath, label, marker, transformFn) {
+    if (!fullPath || !existsSync(fullPath)) {
+        console.warn(`[patch-baileys] No encontrado: ${label}`);
         return;
     }
     const original = readFileSync(fullPath, 'utf8');
     if (original.includes(marker)) {
-        console.log(`[patch-baileys] Ya aplicado (${marker}) en ${relPath}`);
+        console.log(`[patch-baileys] Ya aplicado (${marker}) en ${label}`);
         return;
     }
     const updated = transformFn(original);
     if (!updated || updated === original) {
-        console.warn(`[patch-baileys] Patrón no coincidió en ${relPath} (revisar versión)`);
+        console.warn(`[patch-baileys] Patrón no coincidió en ${label} (revisar versión)`);
         return;
     }
     writeFileSync(fullPath, updated, 'utf8');
-    console.log(`[patch-baileys] Parche aplicado correctamente: ${marker} -> ${relPath}`);
+    console.log(`[patch-baileys] Parche aplicado correctamente: ${marker} -> ${label}`);
 }
 
-// 1. PR #2763 + digao-lanches-bot#2: Fallback LID <-> PN en decryptMessageNode
-patchFile('Utils/decode-wa-message.js', 'NEEKO_LID_PN_FALLBACK_V1', (src) => {
-    const pattern = /case\s+['"]pkmsg['"]\s*:\s*case\s+['"]msg['"]\s*:\s*\{?\s*const\s+user\s*=\s*isJidUser\(sender\)\s*\?\s*sender\s*:\s*author\s*;\s*msgBuffer\s*=\s*await\s+repository\.decryptMessage\(\{\s*jid:\s*user\s*,\s*type:\s*e2eType\s*,\s*ciphertext:\s*content\s*,?\s*\}\)\s*;\s*break\s*;\s*\}?/g;
+// 1. Drenar lotes offline > 100 cada 8s y corregir offline="0" en Baileys 7.2.0
+const socketPath = resolveFirstExisting([
+    resolve('node_modules/@whiskeysockets/baileys/lib/Socket/socket.js'),
+    resolve('node_modules/@whiskeysockets/baileys/dist/Socket/socket.js')
+]);
 
-    return src.replace(pattern, `case 'pkmsg':
-case 'msg': {
-    // NEEKO_LID_PN_FALLBACK_V1
-    const user = isJidUser(sender) ? sender : author;
-    try {
-        msgBuffer = await repository.decryptMessage({
-            jid: user,
-            type: e2eType,
-            ciphertext: content
-        });
-    } catch (primaryErr) {
-        const isLid = user.endsWith('@lid');
-        let altUser = isLid
-            ? (stanza.attrs.participant_pn || stanza.attrs.sender_pn || stanza.attrs.peer_recipient_pn)
-            : (stanza.attrs.participant_lid || stanza.attrs.sender_lid || stanza.attrs.peer_recipient_lid);
-        if (!altUser || altUser === user) {
-            throw primaryErr;
-        }
-        const deviceMatch = user.match(/^[^:]+:(\\d+)@/);
-        if (deviceMatch && !altUser.includes(':')) {
-            altUser = altUser.replace('@', ':' + deviceMatch[1] + '@');
-        }
-        try {
-            msgBuffer = await repository.decryptMessage({
-                jid: altUser,
-                type: e2eType,
-                ciphertext: content
-            });
-        } catch {
-            throw primaryErr;
-        }
-    }
-    break;
-}`);
-});
-
-// 2. Issue #2917 / PR #2923: Usar pipeline() en downloadEncryptedContent para evitar hang de server_sync
-patchFile('Utils/messages-media.js', 'NEEKO_PIPELINE_STREAM_V1', (src) => {
+patchAbsoluteFile(socketPath, 'Socket/socket.js', 'NEEKO_OFFLINE_BATCH_V2', (src) => {
     let updated = src;
-    if (!updated.includes('pipeline')) {
-        updated = `import { pipeline } from 'stream';\n` + updated;
-    }
-    updated = updated.replace(
-        /return\s+fetched\.pipe\(\s*output\s*,\s*\{\s*end:\s*true\s*\}\s*\)\s*;?/g,
-        `// NEEKO_PIPELINE_STREAM_V1\n    pipeline(fetched, output, () => {});\n    return output;`
-    );
-    return updated;
-});
 
-// 3. Issue #2954 / PR #2926 / Issue #2810: Drenar lotes offline > 100 y corregir offline="0"
-patchFile('Socket/socket.js', 'NEEKO_OFFLINE_BATCH_V1', (src) => {
-    let updated = src;
     updated = updated.replace(
-        /!!node\.attrs\.offline\b/g,
-        `/* NEEKO_OFFLINE_BATCH_V1 */ (node.attrs.offline !== undefined && node.attrs.offline !== '0')`
+        /(?:!!|Boolean\()\s*node\.attrs\.offline\s*\)?/g,
+        `/* NEEKO_OFFLINE_BATCH_V2 */ (node.attrs.offline !== undefined && node.attrs.offline !== '0')`
     );
+
     updated = updated.replace(
         /sendNode\(\{\s*tag:\s*['"]ib['"]\s*,\s*attrs:\s*\{\}\s*,\s*content:\s*\[\{\s*tag:\s*['"]offline_batch['"]\s*,\s*attrs:\s*\{\s*count:\s*['"]100['"]\s*\}\s*\}\]\s*\}\)/g,
         `(() => {
-            // NEEKO_OFFLINE_BATCH_V1
+            // NEEKO_OFFLINE_BATCH_V2
             const reqBatch = () => sendNode({ tag: 'ib', attrs: {}, content: [{ tag: 'offline_batch', attrs: { count: '100' } }] }).catch(() => {});
             reqBatch();
             if (!ws._neekoOfflineTimer) {
                 ws._neekoOfflineTimer = setInterval(reqBatch, 8000);
+                ws._neekoOfflineTimer.unref?.();
+                ws.once?.('close', () => {
+                    if (ws._neekoOfflineTimer) {
+                        clearInterval(ws._neekoOfflineTimer);
+                        ws._neekoOfflineTimer = null;
+                    }
+                });
             }
             return Promise.resolve();
         })()`
     );
+
     updated = updated.replace(
-        /ws\.on\(\s*['"]CB:ib,,offline['"]\s*,\s*\(\)\s*=>\s*\{/g,
-        `ws.on('CB:ib,,offline', () => { if (ws._neekoOfflineTimer) { clearInterval(ws._neekoOfflineTimer); ws._neekoOfflineTimer = null; }`
+        /(\.on\(\s*['"]CB:ib,,offline['"]\s*,\s*\([^)]*\)\s*=>\s*\{)/g,
+        `$1 if (ws._neekoOfflineTimer) { clearInterval(ws._neekoOfflineTimer); ws._neekoOfflineTimer = null; }`
     );
+
     return updated;
 });
 
-// 4. Issue #2858 / PR #2866: Enviar ACK a stanzas <status>
-patchFile('Socket/messages-recv.js', 'NEEKO_STATUS_ACK_V1', (src) => {
-    return src.replace(
-        /ws\.on\(\s*['"]CB:notification['"]\s*,/g,
-        `// NEEKO_STATUS_ACK_V1\n    ws.on('CB:status', (node) => sendMessageAck(node));\n    ws.on('CB:notification',`
-    );
-});
+// 2. Verificar si protococktail decodifica el campo 26 (audioMessage) en StickerMessage
+let resolvedProtococktail = null;
+try {
+    resolvedProtococktail = fileURLToPath(import.meta.resolve('protococktail'));
+} catch {
+    // Fallback por ruta relativa
+}
 
-// 5. Issue #2340 / PR #2372 (adaptado a 6.7.24): Mutex por dirección Signal + Grace period de 60s en PreKeys
-patchFile('Signal/libsignal.js', 'NEEKO_SESSION_STABILITY_V2', (src) => {
-    // Si ya tiene V1 aplicado en node_modules, actualizar solo la rama cleanup y el marcador a V2
-    if (src.includes('NEEKO_SESSION_STABILITY_V1')) {
-        return src
-            .replace('NEEKO_SESSION_STABILITY_V1', 'NEEKO_SESSION_STABILITY_V2')
-            .replace(
-                'const cleanup = next.finally(() => {',
-                'const cleanup = next.then(() => {}, () => {}).finally(() => {'
-            );
-    }
+const protococktailPath = resolveFirstExisting([
+    resolvedProtococktail,
+    resolve('node_modules/protococktail/index.js'),
+    resolve('node_modules/protococktail/dist/index.js'),
+    resolve('node_modules/@whiskeysockets/baileys/node_modules/protococktail/index.js')
+]);
 
-    let out = src;
+if (protococktailPath) {
+    const protoSrc = readFileSync(protococktailPath, 'utf8');
+    const yaSoportaAudioSticker =
+        /StickerMessage[\s\S]{0,4000}audioMessage/.test(protoSrc) ||
+        protoSrc.includes('NEEKO_SOUND_STICKER_DECODE_V2');
 
-    const repoHeaderRe = /function makeLibSignalRepository\(auth\)\s*\{\s*const storage = signalStorage\(auth\);/;
-    if (!repoHeaderRe.test(out)) return src;
-    out = out.replace(
-        repoHeaderRe,
-        `function makeLibSignalRepository(auth) {
-    // NEEKO_SESSION_STABILITY_V2
-    const storage = signalStorage(auth);
-    const neekoSessionLocks = new Map();
-    const neekoWithSessionLock = (addr, task) => {
-        const lockKey = addr.toString();
-        const prev = neekoSessionLocks.get(lockKey) || Promise.resolve();
-        const next = prev.catch(() => {}).then(task);
-        const cleanup = next.then(() => {}, () => {}).finally(() => {
-            if (neekoSessionLocks.get(lockKey) === cleanup) {
-                neekoSessionLocks.delete(lockKey);
+    if (yaSoportaAudioSticker) {
+        console.log('[patch-baileys] protococktail ya soporta StickerMessage.audioMessage.');
+    } else {
+        patchAbsoluteFile(protococktailPath, 'protococktail', 'NEEKO_SOUND_STICKER_DECODE_V2', (src) => {
+            // Caso A: Esquema generado estilo protobufjs (switch sobre tag >>> 3)
+            const switchDecodeRe = /(StickerMessage\.decode\s*=\s*function\s+decode\([\s\S]*?\b(\w+)\s*=\s*new\s+(?:[\w$.]+\.)?StickerMessage\(\)[\s\S]*?)(default:\s*(\w+)\.skipType\((\w+)\s*&\s*7\);)/;
+            const switchMatch = src.match(switchDecodeRe);
+            if (switchMatch) {
+                const [, beforeDefault, msgVar, defaultClause, readerVar] = switchMatch;
+                const replacement =
+                    `${beforeDefault}case 26:\n` +
+                    `                        // NEEKO_SOUND_STICKER_DECODE_V2\n` +
+                    `                        ${msgVar}.audioMessage = AudioMessage.decode(${readerVar}, ${readerVar}.uint32());\n` +
+                    `                        break;\n` +
+                    `                    ${defaultClause}`;
+                return src.replace(switchDecodeRe, () => replacement);
             }
+
+            // Caso B: Esquema declarativo protococktail v2 (campos por número en StickerMessage)
+            const tableDecodeRe = /(StickerMessage[\s\S]{0,2500}?\b19\s*:\s*\{[^}]+\}\s*,?)/;
+            const tableMatch = src.match(tableDecodeRe);
+            if (tableMatch) {
+                return src.replace(
+                    tableDecodeRe,
+                    `$1\n            /* NEEKO_SOUND_STICKER_DECODE_V2 */ 26: { name: 'audioMessage', type: () => AudioMessage },`
+                );
+            }
+
+            return src;
         });
-        neekoSessionLocks.set(lockKey, cleanup);
-        return next;
-    };`
-    );
-
-    const decryptRe = /async decryptMessage\(\{\s*jid,\s*type,\s*ciphertext\s*\}\)\s*\{\s*const addr = jidToSignalProtocolAddress\(jid\);\s*(const session = new libsignal\.SessionCipher\(storage, addr\);[\s\S]*?return result;)\s*\},/;
-    if (!decryptRe.test(out)) return src;
-    out = out.replace(
-        decryptRe,
-        `async decryptMessage({ jid, type, ciphertext }) {
-            const addr = jidToSignalProtocolAddress(jid);
-            return neekoWithSessionLock(addr, async () => {
-                $1
-            });
-        },`
-    );
-
-    const encryptRe = /async encryptMessage\(\{\s*jid,\s*data\s*\}\)\s*\{\s*const addr = jidToSignalProtocolAddress\(jid\);\s*(const cipher = new libsignal\.SessionCipher\(storage, addr\);[\s\S]*?return \{ type, ciphertext: Buffer\.from\(body, 'binary'\) \};)\s*\},/;
-    if (!encryptRe.test(out)) return src;
-    out = out.replace(
-        encryptRe,
-        `async encryptMessage({ jid, data }) {
-            const addr = jidToSignalProtocolAddress(jid);
-            return neekoWithSessionLock(addr, async () => {
-                $1
-            });
-        },`
-    );
-
-    const injectRe = /async injectE2ESession\(\{\s*jid,\s*session\s*\}\)\s*\{([\s\S]*?await cipher\.initOutgoing\(session\);)\s*\},/;
-    if (!injectRe.test(out)) return src;
-    out = out.replace(
-        injectRe,
-        `async injectE2ESession({ jid, session }) {
-            const addr = jidToSignalProtocolAddress(jid);
-            return neekoWithSessionLock(addr, async () => {$1
-            });
-        },`
-    );
-
-    const removePreKeyRe = /removePreKey\s*:\s*(?:async\s*)?\(\s*id\s*\)\s*=>\s*keys\.set\(\s*\{\s*['"]pre-key['"]\s*:\s*\{\s*\[id\]\s*:\s*null\s*\}\s*\}\s*\)/;
-    if (!removePreKeyRe.test(out)) return src;
-    out = out.replace(
-        removePreKeyRe,
-        `removePreKey: (id) => {
-            if (!globalThis.__neekoPendingPreKeyDeletes) {
-                globalThis.__neekoPendingPreKeyDeletes = new Set();
-            }
-            const keyId = String(id);
-            if (globalThis.__neekoPendingPreKeyDeletes.has(keyId)) {
-                return Promise.resolve();
-            }
-            globalThis.__neekoPendingPreKeyDeletes.add(keyId);
-            const timer = setTimeout(() => {
-                globalThis.__neekoPendingPreKeyDeletes.delete(keyId);
-                Promise.resolve(keys.set({ 'pre-key': { [id]: null } })).catch(() => {});
-            }, 60_000);
-            if (typeof timer.unref === 'function') timer.unref();
-            return Promise.resolve();
-        }`
-    );
-
-    return out;
-});
-
-// 6. Decodificar campo 26 (AudioMessage) dentro de StickerMessage para robar sound stickers externos
-patchFile('../WAProto/index.js', 'NEEKO_SOUND_STICKER_DECODE_V1', (src) => {
-    const stickerDecodeRe = /(StickerMessage\.decode\s*=\s*function\s+decode\([\s\S]*?\b(\w+)\s*=\s*new\s+(?:[\w$.]+\.)?StickerMessage\(\)[\s\S]*?)(default:\s*(\w+)\.skipType\((\w+)\s*&\s*7\);)/;
-    const match = src.match(stickerDecodeRe);
-    if (!match) return src;
-
-    const [, beforeDefault, msgVar, defaultClause, readerVar] = match;
-    const replacement =
-        `${beforeDefault}case 26:\n` +
-        `                        // NEEKO_SOUND_STICKER_DECODE_V1\n` +
-        `                        ${msgVar}.audioMessage = $root.proto.Message.AudioMessage.decode(${readerVar}, ${readerVar}.uint32());\n` +
-        `                        break;\n` +
-        `                    ${defaultClause}`;
-
-    return src.replace(stickerDecodeRe, () => replacement);
-});
+    }
+} else {
+    console.warn('[patch-baileys] No se encontró protococktail (se inspeccionará tras npm install).');
+}

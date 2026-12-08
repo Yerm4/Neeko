@@ -2,6 +2,103 @@ import { jidNormalizedUser } from '@whiskeysockets/baileys';
 
 const INVISIBLE_CHARS_REGEX = /[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g;
 
+const pnToLidCache = new Map();
+const lidToPnCache = new Map();
+const MAX_JID_MAP_ENTRIES = 4000;
+
+export function isPnUser(jid) {
+    return typeof jid === 'string' && jid.endsWith('@s.whatsapp.net');
+}
+
+export function isLidUser(jid) {
+    return typeof jid === 'string' && jid.endsWith('@lid');
+}
+
+export function isUserJid(jid) {
+    return isPnUser(jid) || isLidUser(jid);
+}
+
+export function registrarMapeoLidPn(jidA, jidB) {
+    if (!jidA || !jidB) return;
+    const normA = jidNormalizedUser(jidA);
+    const normB = jidNormalizedUser(jidB);
+
+    let pn = null;
+    let lid = null;
+
+    if (isPnUser(normA) && isLidUser(normB)) {
+        pn = normA;
+        lid = normB;
+    } else if (isLidUser(normA) && isPnUser(normB)) {
+        lid = normA;
+        pn = normB;
+    }
+
+    if (!pn || !lid) return;
+
+    if (pnToLidCache.size >= MAX_JID_MAP_ENTRIES && !pnToLidCache.has(pn)) {
+        pnToLidCache.delete(pnToLidCache.keys().next().value);
+    }
+    if (lidToPnCache.size >= MAX_JID_MAP_ENTRIES && !lidToPnCache.has(lid)) {
+        lidToPnCache.delete(lidToPnCache.keys().next().value);
+    }
+
+    pnToLidCache.set(pn, lid);
+    lidToPnCache.set(lid, pn);
+}
+
+export async function obtenerVariantesUsuario(sock, jid, altJid = null) {
+    const jids = new Set();
+    let pn = null;
+    let lid = null;
+
+    for (const raw of [jid, altJid]) {
+        if (!raw || typeof raw !== 'string') continue;
+        const norm = jidNormalizedUser(raw);
+        jids.add(norm);
+        if (isPnUser(norm)) pn = norm;
+        if (isLidUser(norm)) lid = norm;
+    }
+
+    if (pn && lid) {
+        registrarMapeoLidPn(lid, pn);
+    }
+
+    if (pn && !lid) {
+        lid = pnToLidCache.get(pn) || null;
+        if (!lid && sock?.signalRepository?.lidMapping?.getLIDForPN) {
+            try {
+                const resolved = await sock.signalRepository.lidMapping.getLIDForPN(pn);
+                if (resolved) {
+                    lid = jidNormalizedUser(resolved);
+                    registrarMapeoLidPn(lid, pn);
+                }
+            } catch {
+                // Ignorar si aún no existe mapeo
+            }
+        }
+        if (lid) jids.add(lid);
+    }
+
+    if (lid && !pn) {
+        pn = lidToPnCache.get(lid) || null;
+        if (!pn && sock?.signalRepository?.lidMapping?.getPNForLID) {
+            try {
+                const resolved = await sock.signalRepository.lidMapping.getPNForLID(lid);
+                if (resolved) {
+                    pn = jidNormalizedUser(resolved);
+                    registrarMapeoLidPn(lid, pn);
+                }
+            } catch {
+                // Ignorar si aún no existe mapeo
+            }
+        }
+        if (pn) jids.add(pn);
+    }
+
+    return { jids, pn, lid };
+}
+
 export function extraerContenidoMensaje(message) {
     let actual = message;
     for (let i = 0; i < 4 && actual; i++) {
@@ -33,6 +130,7 @@ export function getContextInfo(msg) {
         m.audioMessage?.contextInfo ||
         m.documentMessage?.contextInfo ||
         m.stickerMessage?.contextInfo ||
+        m.lottieStickerMessage?.message?.stickerMessage?.contextInfo ||
         null
     );
 }
@@ -65,31 +163,24 @@ export function extractQuotedText(msg) {
     return '';
 }
 
-/**
- * Normaliza un número de teléfono (con espacios, guiones, +, 04xx... o @numero)
- * o un JID completo (@s.whatsapp.net / @lid) a un JID válido de WhatsApp.
- */
 export function normalizarDestino(raw) {
     if (!raw || typeof raw !== 'string') return null;
 
     const limpio = raw.replace(INVISIBLE_CHARS_REGEX, '').trim();
     if (!limpio) return null;
 
-    // JID completo (el '@' está después del identificador, no al inicio como en @58412...)
     if (limpio.includes('@') && !limpio.startsWith('@')) {
         const jid = jidNormalizedUser(limpio.replace(/\s+/g, ''));
-        return jid.endsWith('@s.whatsapp.net') || jid.endsWith('@lid') ? jid : null;
+        return isUserJid(jid) ? jid : null;
     }
 
     let digitos = limpio.replace(/\D/g, '');
     if (!digitos) return null;
 
-    // Prefijo internacional 00 (ej. 00584121234567 -> 584121234567)
     if (digitos.startsWith('00') && digitos.length > 9) {
         digitos = digitos.slice(2);
     }
 
-    // Formato local venezolano (ej. 04121234567 -> 584121234567)
     if (digitos.length === 11 && digitos.startsWith('0')) {
         digitos = `58${digitos.slice(1)}`;
     }
@@ -101,10 +192,6 @@ export function normalizarDestino(raw) {
     return `${digitos}@s.whatsapp.net`;
 }
 
-/**
- * Extrae uno o varios JIDs desde texto libre, soportando números con espacios/guiones
- * y múltiples números separados por comas, saltos de línea o espacios si ya están completos.
- */
 export function extraerDestinosTexto(rawArgs, ignoredMentionUsers = new Set()) {
     if (!rawArgs || typeof rawArgs !== 'string') return [];
 
@@ -129,7 +216,6 @@ export function extraerDestinosTexto(rawArgs, ignoredMentionUsers = new Set()) {
 
         if (!tokens.length) continue;
 
-        // Si cada token separado por espacio ya es un número/JID completo (10-15 dígitos), tratarlos por separado
         if (tokens.length > 1) {
             const todosCompletos = tokens.every((t) => {
                 if (t.includes('@') && !t.startsWith('@')) return Boolean(normalizarDestino(t));
@@ -146,7 +232,6 @@ export function extraerDestinosTexto(rawArgs, ignoredMentionUsers = new Set()) {
             }
         }
 
-        // Caso contrario, unir los fragmentos como un solo teléfono escrito con espacios/guiones
         const jidUnico = normalizarDestino(tokens.join(''));
         if (jidUnico) resultados.push(jidUnico);
     }

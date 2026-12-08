@@ -2,6 +2,7 @@ import { jidNormalizedUser } from '@whiskeysockets/baileys';
 import { SETTINGS } from '#config/settings.js';
 import { isAllowedChat } from '#core/permisos.js';
 import { getBotDb } from '#core/database.js';
+import { registrarMapeoLidPn, obtenerVariantesUsuario } from '#core/helpers.js';
 
 const METADATA_TTL_MS = 5 * 60 * 1000;
 
@@ -10,14 +11,14 @@ const DEFAULT_CONFIG = {
     goodbye: false,
     welcomeText: null,
     goodbyeText: null,
-    kickText: null, 
+    kickText: null,
     rsEnabled: true
 };
 
 const MENSAJE_LLEGADA_NEEKO =
     `¡Holaa! *${SETTINGS.botName}* acaba de llegar a *{grupo}*~ \n` +
-`¡Qué buen sho'ma se siente por aquí!
-Pueden escribir *!help* para ver todo lo que sé hacer.`;
+    `¡Qué buen sho'ma se siente por aquí!\n` +
+    `Pueden escribir *!help* para ver todo lo que sé hacer.`;
 
 const DEFAULT_WELCOME_TEXT =
     `¡Hola {usuario}! Bienvenido/a a *{grupo}* \n` +
@@ -105,6 +106,14 @@ async function obtenerInfoGrupo(sock, groupId) {
         const participantMap = new Map(cached?.participantMap || []);
         for (const p of meta?.participants || []) {
             if (!p?.id) continue;
+            if (p.lid && p.phoneNumber) {
+                registrarMapeoLidPn(p.lid, p.phoneNumber);
+            } else if (p.id && p.phoneNumber) {
+                registrarMapeoLidPn(p.id, p.phoneNumber);
+            } else if (p.id && p.lid) {
+                registrarMapeoLidPn(p.lid, p.id);
+            }
+
             for (const variante of [p.id, p.lid, p.phoneNumber]) {
                 if (variante) {
                     participantMap.set(jidNormalizedUser(variante), p.id);
@@ -144,10 +153,12 @@ function extraerCandidatosJid(participante) {
 function esLaPropiaNeeko(participante, sock) {
     const neekoIds = new Set(
         [
+            ...(sock.neekoIds || []),
             sock.neekoJid,
             sock.neekoLid,
             sock.user?.id ? jidNormalizedUser(sock.user.id) : null,
-            sock.user?.lid ? jidNormalizedUser(sock.user.lid) : null
+            sock.user?.lid ? jidNormalizedUser(sock.user.lid) : null,
+            sock.user?.phoneNumber ? jidNormalizedUser(sock.user.phoneNumber) : null
         ].filter(Boolean)
     );
 
@@ -156,12 +167,17 @@ function esLaPropiaNeeko(participante, sock) {
     return candidatos.some((jid) => neekoIds.has(jid));
 }
 
-function fueExpulsado(participante, authorNorm, sock, participantMap) {
+async function fueExpulsado(participante, authorNorm, sock, participantMap) {
     if (!authorNorm) return false;
     if (esLaPropiaNeeko(authorNorm, sock)) return true;
 
     const candidatos = extraerCandidatosJid(participante);
     if (candidatos.includes(authorNorm)) return false;
+
+    const authorVariantes = await obtenerVariantesUsuario(sock, authorNorm);
+    for (const v of authorVariantes.jids) {
+        if (candidatos.includes(v)) return false;
+    }
 
     const authorCanonical = participantMap?.get(authorNorm);
     if (authorCanonical && candidatos.some((jid) => participantMap.get(jid) === authorCanonical)) {
@@ -197,6 +213,12 @@ export function registrarEventosGrupo(sock, opciones = {}) {
             const usuariosNormales = [];
 
             for (const p of participants) {
+                if (typeof p === 'object' && p) {
+                    if (p.lid && p.phoneNumber) registrarMapeoLidPn(p.lid, p.phoneNumber);
+                    else if (p.id && p.phoneNumber) registrarMapeoLidPn(p.id, p.phoneNumber);
+                    else if (p.id && p.lid) registrarMapeoLidPn(p.lid, p.id);
+                }
+
                 if (esLaPropiaNeeko(p, sock)) {
                     neekoAfectada = true;
                 } else {
@@ -219,8 +241,9 @@ export function registrarEventosGrupo(sock, opciones = {}) {
 
             if (action === 'add' && neekoAfectada) {
                 const { subject, desc } = await obtenerInfoGrupo(sock, groupId);
+                const neekoTag = (sock.neekoJid || sock.neekoLid || '').split('@')[0];
                 const textoLlegada = aplicarPlantilla(MENSAJE_LLEGADA_NEEKO, {
-                    mencionesTexto: `@${(sock.neekoJid || '').split('@')[0]}`,
+                    mencionesTexto: neekoTag ? `@${neekoTag}` : SETTINGS.botName,
                     subject,
                     desc
                 });
@@ -249,7 +272,7 @@ export function registrarEventosGrupo(sock, opciones = {}) {
                 const salieron = [];
 
                 for (const u of usuariosNormales) {
-                    if (fueExpulsado(u.raw, authorNorm, sock, participantMap)) {
+                    if (await fueExpulsado(u.raw, authorNorm, sock, participantMap)) {
                         expulsados.push(u.jid);
                     } else {
                         salieron.push(u.jid);
@@ -262,7 +285,7 @@ export function registrarEventosGrupo(sock, opciones = {}) {
                     const mencionesTexto = expulsados.map((jid) => `@${jid.split('@')[0]}`).join(', ');
                     const plantilla = config.kickText || DEFAULT_KICK_TEXT;
                     const texto = aplicarPlantilla(plantilla, { mencionesTexto, subject, desc, adminTexto });
-                    const mentions = authorNorm && !expulsados.includes(authorNorm) && plantilla.includes('{admin}')
+                    const mentions = authorNorm && !expulsados.includes(authorNorm) && /\{admin\}/i.test(plantilla)
                         ? [...expulsados, authorNorm]
                         : expulsados;
 
@@ -288,7 +311,7 @@ export async function enviarPruebaEventoGrupo(sock, groupId, tipo, { targetJid, 
     const { subject, desc } = await obtenerInfoGrupo(sock, groupId);
 
     if (tipo === 'llegada') {
-        const neekoTag = (sock.neekoJid || sock.user?.id || '').split('@')[0];
+        const neekoTag = (sock.neekoJid || sock.neekoLid || sock.user?.id || '').split('@')[0];
         const textoLlegada = aplicarPlantilla(MENSAJE_LLEGADA_NEEKO, {
             mencionesTexto: neekoTag ? `@${neekoTag}` : SETTINGS.botName,
             subject,
@@ -301,7 +324,7 @@ export async function enviarPruebaEventoGrupo(sock, groupId, tipo, { targetJid, 
 
     const objetivo = targetJid
         ? jidNormalizedUser(targetJid)
-        : (sock.neekoJid || jidNormalizedUser(sock.user?.id));
+        : (sock.neekoJid || sock.neekoLid || jidNormalizedUser(sock.user?.id));
 
     if (!objetivo) return;
 

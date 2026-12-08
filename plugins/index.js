@@ -2,6 +2,7 @@
 import { isAdmin } from '#core/permisos.js';
 import { safelyResponse } from '#core/response.js';
 import { isUserMuted } from '#core/mute.js';
+import { obtenerVariantesUsuario } from '#core/helpers.js';
 
 import {
     welcomeCmd,
@@ -34,8 +35,8 @@ import { randomStickerCmd } from './rs.js';
 import { stickerCmd } from './s.js';
 import { bcvCmd } from './bcv.js';
 import { pfpCmd } from './pfp.js';
-import { toImgCmd } from './toimg.js'
-import { toVidCmd } from './tovid.js'
+import { toImgCmd } from './toimg.js';
+import { toVidCmd } from './tovid.js';
 
 import { randomCmd } from './random.js';
 
@@ -86,18 +87,35 @@ for (const cmd of listCmds) {
 
 export async function processCmd(ctx) {
     const { sock, msg, chatId, text, timeNow, botState, quotedMsgId } = ctx;
-    const senderId = msg.key?.participant || msg.participant;
-    const senderAlt = msg.key?.participantAlt;
+    const isGroup = chatId.endsWith('@g.us');
 
-    // Ignorar en completo silencio a usuarios silenciados en este grupo
-    if (chatId.endsWith('@g.us') && !msg.key?.fromMe && isUserMuted(chatId, senderId, senderAlt)) {
+    const senderId =
+        msg.key?.participant ||
+        msg.participant ||
+        (!isGroup ? chatId : null);
+
+    const senderAlt =
+        msg.key?.participantAlt ||
+        msg.participantAlt ||
+        (!isGroup ? msg.key?.remoteJidAlt : null);
+
+    const senderIdentities = await obtenerVariantesUsuario(sock, senderId, senderAlt);
+    ctx.senderId = senderId;
+    ctx.senderAlt = senderAlt;
+    ctx.senderIdentities = senderIdentities;
+
+    if (
+        isGroup &&
+        !msg.key?.fromMe &&
+        isUserMuted(chatId, senderIdentities.pn || senderId, senderIdentities.lid || senderAlt)
+    ) {
         return;
     }
 
     const cmdText = text.trim().split(/\s+/)[0];
     let cmd = cmdMap.get(cmdText);
 
-    if (!cmd && chatId.endsWith('@g.us') && quotedMsgId) {
+    if (!cmd && isGroup && quotedMsgId) {
         const userMemory = botState.aiMemory?.get(`${chatId}:${senderId}`);
         if (userMemory && userMemory.lastBotMsgId === quotedMsgId && timeNow - userMemory.updatedAt <= 15 * 60 * 1000) {
             cmd = neekoCmd;
@@ -112,12 +130,12 @@ export async function processCmd(ctx) {
         return;
     }
 
-    if (cmd.onlyGroup && !chatId.endsWith('@g.us')) {
+    if (cmd.onlyGroup && !isGroup) {
         return;
     }
 
     if (cmd.onlyAdmin) {
-        if (!(await isAdmin(sock, chatId, senderId))) {
+        if (!(await isAdmin(sock, chatId, senderId, senderAlt, senderIdentities))) {
             await safelyResponse(sock, msg, 'Neeko no cree que seas admin', true);
             return;
         }

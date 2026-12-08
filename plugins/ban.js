@@ -1,6 +1,10 @@
 import { jidNormalizedUser } from '@whiskeysockets/baileys';
 import { safelyResponse } from '#core/response.js';
-import { getContextInfo, extraerDestinosTexto } from '#core/helpers.js';
+import {
+    getContextInfo,
+    extraerDestinosTexto,
+    registrarMapeoLidPn
+} from '#core/helpers.js';
 import { isNeekoAdmin } from '#core/permisos.js';
 
 const MAX_BAN_TARGETS = 5;
@@ -84,6 +88,10 @@ export const banCmd = {
             const mapaParticipantes = new Map();
             for (const p of participantes) {
                 if (!p?.id) continue;
+                if (p.lid && p.phoneNumber) registrarMapeoLidPn(p.lid, p.phoneNumber);
+                else if (p.id && p.phoneNumber) registrarMapeoLidPn(p.id, p.phoneNumber);
+                else if (p.id && p.lid) registrarMapeoLidPn(p.lid, p.id);
+
                 for (const variante of [p.id, p.lid, p.phoneNumber]) {
                     if (variante) {
                         mapaParticipantes.set(jidNormalizedUser(variante), p);
@@ -91,7 +99,7 @@ export const banCmd = {
                 }
             }
 
-            // Resolver vía onWhatsApp únicamente números que no aparecieron directos en el grupo (máx. 5)
+            // Resolver vía onWhatsApp + lidMapping (en Baileys 7.2.0 onWhatsApp ya no devuelve .lid)
             const sinResolver = candidatos.filter(
                 (jid) => jid.endsWith('@s.whatsapp.net') && !mapaParticipantes.has(jid)
             );
@@ -116,9 +124,19 @@ export const banCmd = {
                 if (porConsultar.length > 0) {
                     const registros = await sock.onWhatsApp(...porConsultar).catch(() => []);
                     for (const reg of registros || []) {
-                        const variantesReg = [reg?.jid, reg?.lid]
+                        if (!reg?.exists || !reg?.jid) continue;
+                        const pnNorm = jidNormalizedUser(reg.jid);
+                        const lidDirecto = await sock.signalRepository?.lidMapping
+                            ?.getLIDForPN?.(pnNorm)
+                            .catch(() => null);
+
+                        const variantesReg = [pnNorm, lidDirecto]
                             .filter(Boolean)
                             .map(jidNormalizedUser);
+
+                        if (lidDirecto) {
+                            registrarMapeoLidPn(lidDirecto, pnNorm);
+                        }
 
                         for (const jidConsulta of porConsultar) {
                             const userConsulta = jidConsulta.split('@')[0];
@@ -138,7 +156,14 @@ export const banCmd = {
             }
 
             const selfIds = new Set(
-                [sock.neekoJid, sock.neekoLid, sock.user?.id, sock.user?.lid]
+                [
+                    ...(sock.neekoIds || []),
+                    sock.neekoJid,
+                    sock.neekoLid,
+                    sock.user?.id,
+                    sock.user?.lid,
+                    sock.user?.phoneNumber
+                ]
                     .filter(Boolean)
                     .map(jidNormalizedUser)
             );

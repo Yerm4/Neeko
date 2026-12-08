@@ -1,7 +1,11 @@
 import { downloadMediaMessage, jidNormalizedUser } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import { safelyResponse } from '#core/response.js';
-import { getContextInfo, extraerContenidoMensaje } from '#core/helpers.js';
+import {
+    getContextInfo,
+    extraerContenidoMensaje,
+    obtenerVariantesUsuario
+} from '#core/helpers.js';
 import { guardarSticker, obtenerAudioStickerPorBuffer } from '#core/database.js';
 import {
     DEFAULT_PACK_NAME,
@@ -73,10 +77,17 @@ export async function robarSticker(ctx, { ctxInfo, mensajeCitado, stickerCitado 
         await sock.sendPresenceUpdate('composing', chatId);
 
         const quotedParticipant = ctxInfo.participant ? jidNormalizedUser(ctxInfo.participant) : '';
-        const isFromMe = Boolean(
-            quotedParticipant &&
-            (quotedParticipant === sock.neekoJid || quotedParticipant === sock.neekoLid)
+        const selfIds = new Set(
+            [
+                ...(sock.neekoIds || []),
+                sock.neekoJid,
+                sock.neekoLid,
+                sock.user?.id ? jidNormalizedUser(sock.user.id) : null,
+                sock.user?.lid ? jidNormalizedUser(sock.user.lid) : null,
+                sock.user?.phoneNumber ? jidNormalizedUser(sock.user.phoneNumber) : null
+            ].filter(Boolean)
         );
+        const isFromMe = Boolean(quotedParticipant && selfIds.has(quotedParticipant));
 
         const quotedKey = {
             remoteJid: chatId,
@@ -101,7 +112,6 @@ export async function robarSticker(ctx, { ctxInfo, mensajeCitado, stickerCitado 
         let audioBuffer = null;
         let audioDuration = null;
 
-        // 1. Intentar descargar el audio incrustado o cacheado del sound sticker
         const audioMessage = obtenerAudioDeSoundStickerEntrante(ctxInfo.stanzaId, stickerCitado);
         if (audioMessage) {
             try {
@@ -129,7 +139,6 @@ export async function robarSticker(ctx, { ctxInfo, mensajeCitado, stickerCitado 
             }
         }
 
-        // 2. Respaldo: buscar si el sticker ya existía con audio en neeko.db
         if (!audioBuffer) {
             const audioPrevio = obtenerAudioStickerPorBuffer(bufferMedia);
             if (audioPrevio?.audioBuffer) {
@@ -139,12 +148,14 @@ export async function robarSticker(ctx, { ctxInfo, mensajeCitado, stickerCitado 
         }
 
         const rawPushName = (msg.pushName || '').trim();
-        const fallbackId = (msg.key?.participant || msg.key?.remoteJid || '')
-            .split('@')[0]
-            .slice(-6);
+        const rawSender = ctx.senderId || msg.key?.participant || msg.key?.remoteJid || 'Yer';
+        const rawSenderAlt = ctx.senderAlt || msg.key?.participantAlt || msg.key?.remoteJidAlt || null;
+        const { pn } = await obtenerVariantesUsuario(sock, rawSender, rawSenderAlt);
+        const senderId = pn || rawSender;
+
+        const fallbackId = senderId.split('@')[0].slice(-6);
         const packName = DEFAULT_PACK_NAME;
         const authorName = `User: ${rawPushName || fallbackId || 'Usuario'}`;
-        const senderId = msg.key?.participant || msg.key?.remoteJid || 'Yer';
 
         const esAnimado = Boolean(
             stickerCitado.isAnimated ||

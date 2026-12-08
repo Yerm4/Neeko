@@ -7,7 +7,11 @@
 import { Boom } from '@hapi/boom';
 import qrcode from 'qrcode-terminal';
 import { SETTINGS } from '#config/settings.js';
-import { getContextInfo, extraerContenidoMensaje } from '#core/helpers.js';
+import {
+    getContextInfo,
+    extraerContenidoMensaje,
+    registrarMapeoLidPn
+} from '#core/helpers.js';
 import { isAllowedChat } from '#core/permisos.js';
 import { resolveWaVersion, notifyVersionRejected } from '#core/waVersion.js';
 import { useSQLiteAuthState, closeAuthDb } from '#core/sqliteAuthState.js';
@@ -61,7 +65,7 @@ const MAX_RECONNECT_DELAY_MS = 60000;
 const processedMsgIds = new Set();
 const inFlightMsgIds = new Set();
 const MAX_PROCESSED_IDS_RAM = 2500;
-const PROCESSED_MSG_TTL_SEC = 7 * 24 * 3600; // Retener IDs 7 días en SQLite
+const PROCESSED_MSG_TTL_SEC = 7 * 24 * 3600;
 
 let stmtInsertProcessedMsg = null;
 let stmtCleanupProcessedMsg = null;
@@ -146,28 +150,44 @@ function claimMessageForProcessing(msgId, chatId) {
     return true;
 }
 
-// Caché acotada de mensajes enviados para responder a retry receipts (PR #2763 / digao#2)
+// ==========================================
+// CACHÉ DE MENSAJES SALIENTES (BAILEYS 7.2.0)
+// ==========================================
 const sentMessageStore = new Map();
+
+function makeSentStoreKey(key) {
+    if (!key?.id) return null;
+    const jid = key.remoteJid ? jidNormalizedUser(key.remoteJid) : '';
+    const side = key.fromMe ? 'me' : 'them';
+    return `${jid}:${key.id}:${side}`;
+}
+
 function rememberSentMessage(key, message) {
     if (!key?.id || !message) return;
-    sentMessageStore.set(key.id, { at: Date.now(), message });
-    if (sentMessageStore.size > 200) {
+    const storeKey = makeSentStoreKey({ ...key, fromMe: true });
+    if (!storeKey) return;
+
+    sentMessageStore.set(storeKey, { at: Date.now(), message });
+    if (sentMessageStore.size > 300) {
         const oldest = sentMessageStore.keys().next().value;
         sentMessageStore.delete(oldest);
     }
 }
+
 function getCachedMessage(key) {
-    if (!key?.id) return undefined;
-    const entry = sentMessageStore.get(key.id);
+    if (!key?.id || !key?.fromMe) return undefined;
+    const storeKey = makeSentStoreKey(key);
+    if (!storeKey) return undefined;
+
+    const entry = sentMessageStore.get(storeKey);
     if (!entry) return undefined;
     if (Date.now() - entry.at > 15 * 60 * 1000) {
-        sentMessageStore.delete(key.id);
+        sentMessageStore.delete(storeKey);
         return undefined;
     }
     return entry.message;
 }
 
-// Caché de reintentos para que Baileys renegocie sesiones Bad MAC sin bucles
 function createRetryCache(maxEntries = 2000) {
     const store = new Map();
     return {
@@ -228,6 +248,23 @@ const getReconnectDelayMs = () => {
     return Math.min(delay, MAX_RECONNECT_DELAY_MS);
 };
 
+function syncBotIdentities(sock) {
+    const candidatos = [sock.user?.id, sock.user?.lid, sock.user?.phoneNumber]
+        .filter(Boolean)
+        .map(jidNormalizedUser);
+
+    const pn = candidatos.find((j) => j.endsWith('@s.whatsapp.net')) || null;
+    const lid = candidatos.find((j) => j.endsWith('@lid')) || null;
+
+    if (pn && lid) {
+        registrarMapeoLidPn(lid, pn);
+    }
+
+    sock.neekoJid = pn || candidatos[0] || null;
+    sock.neekoLid = lid || null;
+    sock.neekoIds = new Set(candidatos);
+}
+
 function startZombieWatchdog(sock) {
     if (watchdogTimer) clearInterval(watchdogTimer);
     lastActivityAt = Date.now();
@@ -285,6 +322,7 @@ async function startNeeko() {
             browser: Browsers.ubuntu('Chrome'),
             logger,
             msgRetryCounterCache,
+            recentMessageCache: { maxMessages: 512, ttlMs: 300_000 },
             syncFullHistory: false,
             shouldSyncHistoryMessage: () => false,
             markOnlineOnConnect: false,
@@ -306,7 +344,22 @@ async function startNeeko() {
         };
 
         globalSock = sock;
-        sock.ev.on('creds.update', saveCreds);
+
+        sock.ev.on('creds.update', () => {
+            saveCreds();
+            if (sock.user) {
+                syncBotIdentities(sock);
+            }
+        });
+
+        sock.ev.on('lid-mapping.update', (mapping) => {
+            const items = Array.isArray(mapping) ? mapping : [mapping];
+            for (const entry of items) {
+                if (entry?.lid && entry?.pn) {
+                    registrarMapeoLidPn(entry.lid, entry.pn);
+                }
+            }
+        });
 
         registrarEventosGrupo(sock, {
             isActiveSocket: () => globalSock === sock && !isShuttingDown
@@ -344,12 +397,21 @@ async function startNeeko() {
                 const disconnectReason = boomError?.output?.statusCode;
                 const reasonName = getDisconnectReasonName(disconnectReason);
                 const errorMessage = lastDisconnect?.error?.message || boomError?.message || 'Sin mensaje de error';
-                const shouldReconnect = disconnectReason !== DisconnectReason.loggedOut;
+
+                const isTerminalLogout = disconnectReason === DisconnectReason.loggedOut;
+                const isSessionReplaced = disconnectReason === DisconnectReason.connectionReplaced;
+                const shouldReconnect = !isTerminalLogout && !isSessionReplaced;
 
                 if (disconnectReason === 405) {
                     forceVersionRefresh = notifyVersionRejected(version);
                     rawError(
                         `WhatsApp rechazó la versión (${version ? version.join('.') : 'default'}) con 405. Se buscará una revisión actualizada.`
+                    );
+                }
+
+                if (isSessionReplaced) {
+                    rawWarn(
+                        'Conexión reemplazada por otra instancia (440 connectionReplaced). Se detiene la reconexión automática para evitar bucles.'
                     );
                 }
 
@@ -375,9 +437,8 @@ async function startNeeko() {
                 connectedAtSec = Math.floor(Date.now() / 1000);
                 startZombieWatchdog(sock);
 
+                syncBotIdentities(sock);
                 console.log(`¡${SETTINGS.botName} conectado exitosamente a WhatsApp!`);
-                sock.neekoJid = jidNormalizedUser(sock.user?.id);
-                sock.neekoLid = jidNormalizedUser(sock.user?.lid);
                 diagConexion(sock);
 
                 if (!hasNotifiedStartup && sock.user?.id) {
@@ -414,6 +475,14 @@ async function startNeeko() {
 
                     const chatId = msg.key?.remoteJid;
                     if (!chatId || chatId === 'status@broadcast') continue;
+
+                    // Cachear pares LID <-> PN de mensajes entrantes cuando Baileys los provee
+                    if (msg.key?.participant && msg.key?.participantAlt) {
+                        registrarMapeoLidPn(msg.key.participant, msg.key.participantAlt);
+                    }
+                    if (msg.key?.remoteJid && msg.key?.remoteJidAlt) {
+                        registrarMapeoLidPn(msg.key.remoteJid, msg.key.remoteJidAlt);
+                    }
 
                     if (!msg.message) {
                         diagMensajeSinCuerpo(chatId, msg);
@@ -464,9 +533,9 @@ async function startNeeko() {
 
                     const contenido = extraerContenidoMensaje(unwrapped);
                     const stickerEntrante =
-                    contenido.lottieStickerMessage?.message?.stickerMessage ||
-                    contenido.stickerMessage;
-                    
+                        contenido.lottieStickerMessage?.message?.stickerMessage ||
+                        contenido.stickerMessage;
+
                     if (stickerEntrante?.audioMessage) {
                         registrarSoundStickerEntrante(msgId, stickerEntrante);
                     }
@@ -484,7 +553,6 @@ async function startNeeko() {
 
                     if (!text) continue;
 
-                    // Ignorar mensajes self-sync de tu teléfono principal que no sean comandos
                     if (msg.key?.fromMe && !/^[!/.]/.test(rawText)) {
                         continue;
                     }

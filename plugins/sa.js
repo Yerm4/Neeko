@@ -5,7 +5,11 @@ import path from 'path';
 import { downloadMediaMessage } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import { safelyResponse } from '#core/response.js';
-import { getContextInfo, extraerContenidoMensaje } from '#core/helpers.js';
+import {
+    getContextInfo,
+    extraerContenidoMensaje,
+    obtenerVariantesUsuario
+} from '#core/helpers.js';
 import { sendSoundSticker } from '#core/soundSticker.js';
 import { guardarSticker } from '#core/database.js';
 import { obtenerStickerCitado, robarSticker } from '#core/steal.js';
@@ -250,7 +254,6 @@ export const saCmd = {
         const mensajePropio = extraerContenidoMensaje(msg.message || {});
         const tieneVideoPropio = Boolean(mensajePropio.videoMessage);
 
-        // Si responde a un sticker (con o sin audio), delegar el robo unificado a core/steal.js
         if (!tieneVideoPropio) {
             const stickerCitadoInfo = obtenerStickerCitado(msg);
             if (stickerCitadoInfo) {
@@ -303,9 +306,12 @@ export const saCmd = {
             );
 
             const rawPushName = (msg.pushName || '').trim();
-            const fallbackId = (msg.key?.participant || msg.key?.remoteJid || '')
-                .split('@')[0]
-                .slice(-6);
+            const rawSender = ctx.senderId || msg.key?.participant || msg.key?.remoteJid || 'Yer';
+            const rawSenderAlt = ctx.senderAlt || msg.key?.participantAlt || msg.key?.remoteJidAlt || null;
+            const { pn } = await obtenerVariantesUsuario(sock, rawSender, rawSenderAlt);
+            const senderId = pn || rawSender;
+
+            const fallbackId = senderId.split('@')[0].slice(-6);
             const authorName = `User: ${rawPushName || fallbackId || 'Usuario'}`;
 
             const durationHint = Number(mensajeObjetivo.videoMessage?.seconds) || undefined;
@@ -320,7 +326,6 @@ export const saCmd = {
             const duracionSeg = obtenerDuracionWebpSegundos(bufferWebp, TARGET_MAX_DURATION_SEC);
             const audioResultado = await extraerAudioOpus(bufferVideo, duracionSeg);
 
-            const senderId = msg.key?.participant || msg.key?.remoteJid || 'Yer';
             guardarSticker(bufferWebp, {
                 isAnimated: true,
                 createdBy: senderId,

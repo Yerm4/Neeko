@@ -2,7 +2,11 @@ import { fork } from 'child_process';
 import { downloadMediaMessage } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import { safelyResponse } from '#core/response.js';
-import { getContextInfo, extraerContenidoMensaje } from '#core/helpers.js';
+import {
+    getContextInfo,
+    extraerContenidoMensaje,
+    obtenerVariantesUsuario
+} from '#core/helpers.js';
 import { guardarSticker } from '#core/database.js';
 import { DEFAULT_PACK_NAME } from '#core/stickerExif.js';
 import { obtenerStickerCitado, robarSticker } from '#core/steal.js';
@@ -84,7 +88,6 @@ export const stickerCmd = {
             mensajePropio.imageMessage || mensajePropio.videoMessage
         );
 
-        // Si responde a un sticker, delegar el robo unificado a core/steal.js
         if (!tieneMedioPropio) {
             const stickerCitadoInfo = obtenerStickerCitado(msg);
             if (stickerCitadoInfo) {
@@ -141,12 +144,14 @@ export const stickerCmd = {
             );
 
             const rawPushName = (msg.pushName || '').trim();
-            const fallbackId = (msg.key?.participant || msg.key?.remoteJid || '')
-                .split('@')[0]
-                .slice(-6);
+            const rawSender = ctx.senderId || msg.key?.participant || msg.key?.remoteJid || 'Yer';
+            const rawSenderAlt = ctx.senderAlt || msg.key?.participantAlt || msg.key?.remoteJidAlt || null;
+            const { pn } = await obtenerVariantesUsuario(sock, rawSender, rawSenderAlt);
+            const senderId = pn || rawSender;
+
+            const fallbackId = senderId.split('@')[0].slice(-6);
             const packName = DEFAULT_PACK_NAME;
             const authorName = `User: ${rawPushName || fallbackId || 'Usuario'}`;
-            const senderId = msg.key?.participant || msg.key?.remoteJid || 'Yer';
 
             const durationHint = Number(mensajeObjetivo.videoMessage?.seconds) || undefined;
 
