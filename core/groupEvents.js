@@ -3,6 +3,7 @@ import { SETTINGS } from '#config/settings.js';
 import { isAllowedChat, invalidarCacheGrupo } from '#core/permisos.js';
 import { getBotDb } from '#core/database.js';
 import { registrarMapeoLidPn, obtenerVariantesUsuario } from '#core/helpers.js';
+import { extraerFotoPerfil } from '#plugins/pfp.js';
 
 const METADATA_TTL_MS = 5 * 60 * 1000;
 const METADATA_ERROR_TTL_MS = 30 * 1000;
@@ -190,6 +191,49 @@ export async function obtenerInfoGrupo(sock, groupId) {
     }
 }
 
+async function obtenerFotoBienvenida(sock, groupId, jid, identidadesPrevias = null) {
+    if (!jid) return null;
+
+    const candidatosSet = new Set([jidNormalizedUser(jid)]);
+
+    if (identidadesPrevias) {
+        for (const id of identidadesPrevias) {
+            if (id) candidatosSet.add(jidNormalizedUser(id));
+        }
+    }
+
+    const variantes = await obtenerVariantesUsuario(sock, jid);
+    for (const v of variantes.jids) {
+        candidatosSet.add(v);
+    }
+
+    const infoGrupo = await obtenerInfoGrupo(sock, groupId);
+    for (const p of infoGrupo?.participants || []) {
+        if (!p?.id) continue;
+        const varsMiembro = [p.id, p.lid, p.phoneNumber]
+            .filter(Boolean)
+            .map(jidNormalizedUser);
+
+        if (varsMiembro.some((id) => candidatosSet.has(id))) {
+            for (const id of varsMiembro) candidatosSet.add(id);
+        }
+    }
+
+    // Prioriza @s.whatsapp.net antes que @lid para resolver la foto en el primer intento
+    const candidatosOrdenados = [...candidatosSet].sort((a, b) => {
+        const aPn = a.endsWith('@s.whatsapp.net') ? 0 : 1;
+        const bPn = b.endsWith('@s.whatsapp.net') ? 0 : 1;
+        return aPn - bPn;
+    });
+
+    for (const candidatoJid of candidatosOrdenados) {
+        const fotoUrl = await extraerFotoPerfil(sock, candidatoJid);
+        if (fotoUrl) return fotoUrl;
+    }
+
+    return null;
+}
+
 function extraerCandidatosJid(participante) {
     if (!participante) return [];
     const rawList = typeof participante === 'string'
@@ -345,6 +389,30 @@ async function procesarLoteGrupo(batchKey) {
             (jids.length > 1 ? DEFAULT_WELCOME_TEXT_PLURAL : DEFAULT_WELCOME_TEXT);
 
         const texto = aplicarPlantilla(plantilla, { mencionesTexto, subject, desc });
+
+        if (jids.length === 1) {
+            const unicoItem = items.get(jids[0]);
+            const fotoUrl = await obtenerFotoBienvenida(
+                sock,
+                groupId,
+                jids[0],
+                unicoItem?.identidades
+            );
+
+            if (fotoUrl) {
+                try {
+                    await sock.sendMessage(groupId, {
+                        image: { url: fotoUrl },
+                        caption: texto,
+                        mentions
+                    });
+                    return;
+                } catch (err) {
+                    console.warn('[EventosGrupo] No se pudo enviar bienvenida con foto, usando texto:', err?.message || err);
+                }
+            }
+        }
+
         await sock.sendMessage(groupId, { text: texto, mentions });
         return;
     }
@@ -619,6 +687,23 @@ export async function enviarPruebaEventoGrupo(sock, groupId, tipo, { targetJid, 
         /\{admin\}/i.test(plantilla)
             ? [objetivo, adminNorm]
             : [objetivo];
+
+    const esWelcome = tipo !== 'goodbye' && tipo !== 'kick';
+    if (esWelcome) {
+        const fotoUrl = await obtenerFotoBienvenida(sock, groupId, objetivo);
+        if (fotoUrl) {
+            try {
+                await sock.sendMessage(groupId, {
+                    image: { url: fotoUrl },
+                    caption: texto,
+                    mentions
+                });
+                return;
+            } catch (err) {
+                console.warn('[EventosGrupo] No se pudo enviar prueba de bienvenida con foto, usando texto:', err?.message || err);
+            }
+        }
+    }
 
     await sock.sendMessage(groupId, { text: texto, mentions });
 }
