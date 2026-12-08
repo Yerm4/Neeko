@@ -8,6 +8,7 @@ import {
 
 const ACTIVAR_ARGS = new Set(['on', 'activar', '1', 'true', 'si', 'sí']);
 const DESACTIVAR_ARGS = new Set(['off', 'desactivar', '0', 'false', 'no']);
+const MAX_TEMPLATE_LENGTH = 800;
 
 export const welcomeCmd = {
     name: 'welcome',
@@ -81,7 +82,7 @@ export const goodbyeCmd = {
 
         if (DESACTIVAR_ARGS.has(arg)) {
             updateGroupConfig(chatId, { goodbye: false });
-            await safelyResponse(sock, msg, '¡Listo! Neeko desactivó las bienvenidas en este grupo', true);
+            await safelyResponse(sock, msg, '¡Listo! Neeko desactivó las despedidas en este grupo', true);
             return;
         }
 
@@ -113,6 +114,16 @@ export const setWelcomeCmd = {
         if (nuevoTexto.toLowerCase() === 'reset') {
             updateGroupConfig(chatId, { welcomeText: null });
             await safelyResponse(sock, msg, '¡Listo! Neeko volvió a su mensaje de bienvenida original.', true);
+            return;
+        }
+
+        if (nuevoTexto.length > MAX_TEMPLATE_LENGTH) {
+            await safelyResponse(
+                sock,
+                msg,
+                `El mensaje es demasiado largo (${nuevoTexto.length}/${MAX_TEMPLATE_LENGTH} caracteres).`,
+                true
+            );
             return;
         }
 
@@ -149,6 +160,16 @@ export const setGoodbyeCmd = {
             return;
         }
 
+        if (nuevoTexto.length > MAX_TEMPLATE_LENGTH) {
+            await safelyResponse(
+                sock,
+                msg,
+                `El mensaje es demasiado largo (${nuevoTexto.length}/${MAX_TEMPLATE_LENGTH} caracteres).`,
+                true
+            );
+            return;
+        }
+
         const cfg = updateGroupConfig(chatId, { goodbyeText: nuevoTexto });
         const aviso = cfg.goodbye ? '' : '\n\n_(Recuerda activarlas con *!goodbye on* para que se envíen)_';
         await safelyResponse(sock, msg, `¡Mensaje de despedida guardado! ${aviso}`, true);
@@ -182,6 +203,16 @@ export const setKickCmd = {
             return;
         }
 
+        if (nuevoTexto.length > MAX_TEMPLATE_LENGTH) {
+            await safelyResponse(
+                sock,
+                msg,
+                `El mensaje es demasiado largo (${nuevoTexto.length}/${MAX_TEMPLATE_LENGTH} caracteres).`,
+                true
+            );
+            return;
+        }
+
         const cfg = updateGroupConfig(chatId, { kickText: nuevoTexto });
         const aviso = cfg.goodbye ? '' : '\n\n_(Recuerda activarlas con *!goodbye on* para que se envíen)_';
         await safelyResponse(sock, msg, `¡Mensaje de expulsión guardado! ${aviso}`, true);
@@ -202,7 +233,7 @@ function obtenerObjetivoPrueba(msg) {
 export const testWelcomeCmd = {
     name: 'test.welcome',
     triggers: ['!test.welcome'],
-    cooldown: 3 * 1000,
+    cooldown: 5 * 1000,
     onlyAuthorized: true,
     onlyGroup: true,
 
@@ -216,7 +247,7 @@ export const testWelcomeCmd = {
 export const testGoodbyeCmd = {
     name: 'test.goodbye',
     triggers: ['!test.goodbye'],
-    cooldown: 3 * 1000,
+    cooldown: 5 * 1000,
     onlyAuthorized: true,
     onlyGroup: true,
 
@@ -230,7 +261,7 @@ export const testGoodbyeCmd = {
 export const testKickCmd = {
     name: 'test.kick',
     triggers: ['!test.kick'],
-    cooldown: 3 * 1000,
+    cooldown: 5 * 1000,
     onlyAuthorized: true,
     onlyGroup: true,
 
@@ -244,7 +275,7 @@ export const testKickCmd = {
 export const testLlegadaCmd = {
     name: 'test.llegada',
     triggers: ['!test.llegada', '!test.neeko'],
-    cooldown: 3 * 1000,
+    cooldown: 5 * 1000,
     onlyAuthorized: true,
     onlyGroup: true,
 

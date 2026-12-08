@@ -1,10 +1,11 @@
 import { jidNormalizedUser } from '@whiskeysockets/baileys';
-import { safelyResponse } from '#core/response.js';
+import { safelyResponse, marcarLeidoSeguro } from '#core/response.js';
 import { getContextInfo } from '#core/helpers.js';
 
 export const deleteCmd = {
     name: 'delete',
     triggers: ['!delete', '!del'],
+    cooldown: 2 * 1000,
     onlyGroup: true,
     onlyAuthorized: true,
     onlyBotAdmin: true,
@@ -30,7 +31,7 @@ export const deleteCmd = {
         };
 
         try {
-            await sock.readMessages([msg.key]);
+            await marcarLeidoSeguro(sock, msg);
 
             // 1. Borra el mensaje citado
             await sock.sendMessage(chatId, { delete: targetKey });

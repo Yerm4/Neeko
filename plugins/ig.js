@@ -4,7 +4,11 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { safelyResponse } from '#core/response.js';
+import {
+    safelyResponse,
+    marcarLeidoSeguro,
+    actualizarPresenciaSegura
+} from '#core/response.js';
 import { asegurarVideoCompatibleWhatsApp } from '#core/videoNormalize.js';
 import { ejecutarEnColaDescarga, ColaDescargasLlenaError } from '#core/downloadQueue.js';
 
@@ -79,10 +83,11 @@ export const igCmd = {
         const plantillaSalida = path.join(TEMP_DIR, `${idArchivo}.%(ext)s`);
 
         try {
+            await marcarLeidoSeguro(sock, msg);
+
             await ejecutarEnColaDescarga(async () => {
                 await fs.mkdir(TEMP_DIR, { recursive: true });
-                await sock.readMessages([msg.key]);
-                await sock.sendPresenceUpdate('composing', chatId);
+                await actualizarPresenciaSegura(sock, chatId, 'composing');
 
                 const argsCookies = await obtenerArgsCookiesIg();
 
@@ -106,7 +111,7 @@ export const igCmd = {
 
                 const duracion = Number(durRaw);
                 if (Number.isFinite(duracion) && duracion > MAX_DURATION_SEC) {
-                    await sock.sendPresenceUpdate('paused', chatId);
+                    await actualizarPresenciaSegura(sock, chatId, 'paused');
                     await safelyResponse(
                         sock,
                         msg,
@@ -119,7 +124,7 @@ export const igCmd = {
                 const tamanoEstimado = Number(sizeRaw);
                 if (Number.isFinite(tamanoEstimado) && tamanoEstimado > MAX_SIZE_BYTES) {
                     const mb = (tamanoEstimado / (1024 * 1024)).toFixed(1);
-                    await sock.sendPresenceUpdate('paused', chatId);
+                    await actualizarPresenciaSegura(sock, chatId, 'paused');
                     await safelyResponse(
                         sock,
                         msg,
@@ -153,7 +158,7 @@ export const igCmd = {
                 const archivoDescargado = archivos.find((f) => f.startsWith(`${idArchivo}.`));
 
                 if (!archivoDescargado) {
-                    await sock.sendPresenceUpdate('paused', chatId);
+                    await actualizarPresenciaSegura(sock, chatId, 'paused');
                     await safelyResponse(
                         sock,
                         msg,
@@ -172,7 +177,7 @@ export const igCmd = {
                 const stat = await fs.stat(rutaFinal);
                 if (stat.size > MAX_SIZE_BYTES) {
                     await fs.unlink(rutaFinal).catch(() => {});
-                    await sock.sendPresenceUpdate('paused', chatId);
+                    await actualizarPresenciaSegura(sock, chatId, 'paused');
                     await safelyResponse(
                         sock,
                         msg,
@@ -184,7 +189,7 @@ export const igCmd = {
 
                 const titulo = (tituloRaw && tituloRaw !== 'NA' ? tituloRaw : 'Instagram Video').slice(0, 120);
 
-                await sock.sendPresenceUpdate('paused', chatId);
+                await actualizarPresenciaSegura(sock, chatId, 'paused');
                 await sock.sendMessage(
                     chatId,
                     {
@@ -199,7 +204,7 @@ export const igCmd = {
                 );
             });
         } catch (error) {
-            await sock.sendPresenceUpdate('paused', chatId).catch(() => {});
+            await actualizarPresenciaSegura(sock, chatId, 'paused');
             if (error instanceof ColaDescargasLlenaError) {
                 await safelyResponse(
                     sock,

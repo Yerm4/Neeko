@@ -3,7 +3,11 @@ import { promisify } from 'node:util';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import { safelyResponse } from '#core/response.js';
+import {
+    safelyResponse,
+    marcarLeidoSeguro,
+    actualizarPresenciaSegura
+} from '#core/response.js';
 import { asegurarVideoCompatibleWhatsApp } from '#core/videoNormalize.js';
 import { ejecutarEnColaDescarga, ColaDescargasLlenaError } from '#core/downloadQueue.js';
 
@@ -80,15 +84,16 @@ export const tiktokCmd = {
         let urlObjetivo = urlInicial;
 
         try {
+            await marcarLeidoSeguro(sock, msg);
+
             await ejecutarEnColaDescarga(async () => {
                 await fs.mkdir(TEMP_DIR, { recursive: true });
-                await sock.readMessages([msg.key]);
-                await sock.sendPresenceUpdate('composing', chatId);
+                await actualizarPresenciaSegura(sock, chatId, 'composing');
 
                 urlObjetivo = await resolverUrlFinal(urlInicial);
 
                 if (esCarruselFotoTiktok(urlObjetivo)) {
-                    await sock.sendPresenceUpdate('paused', chatId);
+                    await actualizarPresenciaSegura(sock, chatId, 'paused');
                     await safelyResponse(
                         sock,
                         msg,
@@ -127,7 +132,7 @@ export const tiktokCmd = {
                 const archivoDescargado = archivos.find((f) => f.startsWith(`${idArchivo}.`));
 
                 if (!archivoDescargado) {
-                    await sock.sendPresenceUpdate('paused', chatId);
+                    await actualizarPresenciaSegura(sock, chatId, 'paused');
                     await safelyResponse(
                         sock,
                         msg,
@@ -146,7 +151,7 @@ export const tiktokCmd = {
                 const stat = await fs.stat(rutaFinal);
                 if (stat.size > MAX_SIZE_BYTES) {
                     await fs.unlink(rutaFinal).catch(() => {});
-                    await sock.sendPresenceUpdate('paused', chatId);
+                    await actualizarPresenciaSegura(sock, chatId, 'paused');
                     await safelyResponse(
                         sock,
                         msg,
@@ -160,7 +165,7 @@ export const tiktokCmd = {
                 const [, tituloRaw = ''] = lineaInfo.split('\t');
                 const titulo = (tituloRaw && tituloRaw !== 'NA' ? tituloRaw : 'Video').slice(0, 120);
 
-                await sock.sendPresenceUpdate('paused', chatId);
+                await actualizarPresenciaSegura(sock, chatId, 'paused');
                 await sock.sendMessage(
                     chatId,
                     {
@@ -175,7 +180,7 @@ export const tiktokCmd = {
                 );
             });
         } catch (error) {
-            await sock.sendPresenceUpdate('paused', chatId).catch(() => {});
+            await actualizarPresenciaSegura(sock, chatId, 'paused');
 
             if (error instanceof ColaDescargasLlenaError) {
                 await safelyResponse(

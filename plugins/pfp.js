@@ -1,11 +1,15 @@
 import { jidNormalizedUser } from '@whiskeysockets/baileys';
-import { safelyResponse } from '#core/response.js';
+import { safelyResponse, marcarLeidoSeguro, actualizarPresenciaSegura } from '#core/response.js';
 import {
     getContextInfo,
     normalizarDestino,
     obtenerVariantesUsuario,
     registrarMapeoLidPn
 } from '#core/helpers.js';
+import { obtenerInfoGrupo } from '#core/groupEvents.js';
+
+const PFP_CACHE_TTL_MS = 60 * 1000;
+const pfpCache = new Map();
 
 export function obtenerObjetivoFoto(sock, msg, chatId, rawText = '') {
     const ctxInfo = getContextInfo(msg);
@@ -52,20 +56,28 @@ export function obtenerObjetivoFoto(sock, msg, chatId, rawText = '') {
 }
 
 export async function extraerFotoPerfil(sock, jid) {
+    const now = Date.now();
+    const cached = pfpCache.get(jid);
+    if (cached && now < cached.expiresAt) {
+        return cached.url;
+    }
+
+    let url = null;
     try {
-        return await sock.profilePictureUrl(jid, 'image');
+        url = await sock.profilePictureUrl(jid, 'image');
     } catch (err) {
         const status = err?.data || err?.output?.statusCode;
-        if (status === 401 || status === 404) {
-            return null;
-        }
-
-        try {
-            return await sock.profilePictureUrl(jid, 'preview');
-        } catch {
-            return null;
+        if (status !== 401 && status !== 404) {
+            try {
+                url = await sock.profilePictureUrl(jid, 'preview');
+            } catch {
+                url = null;
+            }
         }
     }
+
+    pfpCache.set(jid, { url, expiresAt: now + PFP_CACHE_TTL_MS });
+    return url;
 }
 
 export const pfpCmd = {
@@ -87,16 +99,16 @@ export const pfpCmd = {
         const { jid: targetJid, esExterno } = objetivo;
 
         try {
-            await sock.readMessages([msg.key]);
-            await sock.sendPresenceUpdate('composing', chatId);
+            await marcarLeidoSeguro(sock, msg);
+            await actualizarPresenciaSegura(sock, chatId, 'composing');
 
-            const candidatos = new Set([targetJid]);
+            const candidatosSet = new Set([targetJid]);
             const variantes = await obtenerVariantesUsuario(sock, targetJid);
-            for (const v of variantes.jids) candidatos.add(v);
+            for (const v of variantes.jids) candidatosSet.add(v);
 
             if (chatId.endsWith('@g.us')) {
-                const meta = await sock.groupMetadata(chatId).catch(() => null);
-                for (const p of meta?.participants || []) {
+                const infoGrupo = await obtenerInfoGrupo(sock, chatId);
+                for (const p of infoGrupo?.participants || []) {
                     if (!p?.id) continue;
                     if (p.lid && p.phoneNumber) registrarMapeoLidPn(p.lid, p.phoneNumber);
                     else if (p.id && p.phoneNumber) registrarMapeoLidPn(p.id, p.phoneNumber);
@@ -106,19 +118,26 @@ export const pfpCmd = {
                         .filter(Boolean)
                         .map(jidNormalizedUser);
 
-                    if (varsMiembro.some((id) => candidatos.has(id))) {
-                        for (const id of varsMiembro) candidatos.add(id);
+                    if (varsMiembro.some((id) => candidatosSet.has(id))) {
+                        for (const id of varsMiembro) candidatosSet.add(id);
                     }
                 }
             }
 
+            // Prioriza @s.whatsapp.net antes que @lid para evitar consultas redundantes
+            const candidatosOrdenados = [...candidatosSet].sort((a, b) => {
+                const aPn = a.endsWith('@s.whatsapp.net') ? 0 : 1;
+                const bPn = b.endsWith('@s.whatsapp.net') ? 0 : 1;
+                return aPn - bPn;
+            });
+
             let fotoUrl = null;
-            for (const candidatoJid of candidatos) {
+            for (const candidatoJid of candidatosOrdenados) {
                 fotoUrl = await extraerFotoPerfil(sock, candidatoJid);
                 if (fotoUrl) break;
             }
 
-            await sock.sendPresenceUpdate('paused', chatId);
+            await actualizarPresenciaSegura(sock, chatId, 'paused');
 
             if (!fotoUrl) {
                 await safelyResponse(
@@ -143,7 +162,7 @@ export const pfpCmd = {
             );
         } catch (error) {
             console.error('Error en comando !pfp:', error);
-            await sock.sendPresenceUpdate('paused', chatId);
+            await actualizarPresenciaSegura(sock, chatId, 'paused');
             await safelyResponse(sock, msg, 'Ocurrió un error al intentar descargar la foto de perfil.', true);
         }
     }

@@ -103,15 +103,6 @@ export async function processCmd(ctx) {
         msg.participantAlt ||
         (!isGroup ? msg.key?.remoteJidAlt : null);
 
-    const senderIdentities = await obtenerVariantesUsuario(sock, senderId, senderAlt);
-    ctx.senderId = senderId;
-    ctx.senderAlt = senderAlt;
-    ctx.senderIdentities = senderIdentities;
-
-    if (isGroup && !msg.key?.fromMe && isUserMuted(chatId, senderIdentities.pn || senderId, senderIdentities.lid || senderAlt)) {
-        return;
-    }
-
     const cmdText = text.trim().split(/\s+/)[0];
     let cmd = cmdMap.get(cmdText);
 
@@ -122,11 +113,25 @@ export async function processCmd(ctx) {
         }
     }
 
-    if (!cmd && !text.startsWith('!') && await randomCmd(ctx)) {
+    if (!cmd && text.startsWith('!')) {
+        return;
+    }
+
+    const senderIdentities = await obtenerVariantesUsuario(sock, senderId, senderAlt);
+    ctx.senderId = senderId;
+    ctx.senderAlt = senderAlt;
+    ctx.senderIdentities = senderIdentities;
+
+    if (
+        isGroup &&
+        !msg.key?.fromMe &&
+        isUserMuted(chatId, ...senderIdentities.jids, senderId, senderAlt)
+    ) {
         return;
     }
 
     if (!cmd) {
+        await randomCmd(ctx);
         return;
     }
 

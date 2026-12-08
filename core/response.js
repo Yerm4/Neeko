@@ -5,9 +5,46 @@ import { SETTINGS } from '#config/settings.js';
 const esperar = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const THUMB_PATH = path.resolve('assets', 'media', 'img', 'neeko.jpg');
 
+const MAX_READ_CACHE = 500;
+const PRESENCE_THROTTLE_MS = 4000;
+const NEWSLETTER_ERROR_COOLDOWN_MS = 5 * 60 * 1000;
+
+const readMessageIds = new Set();
+const lastPresenceByChat = new Map();
+
 let cachedThumb;
 let cachedNewsletterMeta = null;
 let cachedNewsletterPromise = null;
+let newsletterFailedUntil = 0;
+
+function registrarLeido(msgId) {
+    if (!msgId) return;
+    if (readMessageIds.size >= MAX_READ_CACHE) {
+        readMessageIds.delete(readMessageIds.keys().next().value);
+    }
+    readMessageIds.add(msgId);
+}
+
+export async function marcarLeidoSeguro(sock, msg) {
+    const msgId = msg?.key?.id;
+    if (!msgId || msg?.key?.fromMe || readMessageIds.has(msgId)) return;
+
+    registrarLeido(msgId);
+    await sock.readMessages([msg.key]).catch(() => {});
+}
+
+export async function actualizarPresenciaSegura(sock, chatId, state) {
+    if (!chatId || !state) return;
+
+    const now = Date.now();
+    const prev = lastPresenceByChat.get(chatId);
+    if (state === 'composing' && prev?.state === 'composing' && now - prev.at < PRESENCE_THROTTLE_MS) {
+        return;
+    }
+
+    lastPresenceByChat.set(chatId, { state, at: now });
+    await sock.sendPresenceUpdate(state, chatId).catch(() => {});
+}
 
 function obtenerMiniatura() {
     if (cachedThumb !== undefined) return cachedThumb || undefined;
@@ -30,6 +67,9 @@ function obtenerMiniatura() {
 
 async function obtenerMetadataCanal(sock, canalUrl) {
     if (cachedNewsletterMeta) return cachedNewsletterMeta;
+    if (Date.now() < newsletterFailedUntil) {
+        throw new Error('Metadata de canal en enfriamiento temporal tras error previo');
+    }
     if (cachedNewsletterPromise) return cachedNewsletterPromise;
 
     cachedNewsletterPromise = (async () => {
@@ -57,6 +97,9 @@ async function obtenerMetadataCanal(sock, canalUrl) {
 
     try {
         return await cachedNewsletterPromise;
+    } catch (err) {
+        newsletterFailedUntil = Date.now() + NEWSLETTER_ERROR_COOLDOWN_MS;
+        throw err;
     } finally {
         cachedNewsletterPromise = null;
     }
@@ -71,13 +114,13 @@ export async function safelyResponse(
 ) {
     const chatId = msg.key.remoteJid;
 
-    await sock.readMessages([msg.key]);
-    await sock.sendPresenceUpdate('composing', chatId);
+    await marcarLeidoSeguro(sock, msg);
+    await actualizarPresenciaSegura(sock, chatId, 'composing');
 
     const retraso = Math.floor(Math.random() * 1000) + 1500;
     await esperar(retraso);
 
-    await sock.sendPresenceUpdate('paused', chatId);
+    await actualizarPresenciaSegura(sock, chatId, 'paused');
     return await sock.sendMessage(
         chatId,
         {

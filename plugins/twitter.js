@@ -9,7 +9,11 @@ import {
     generateWAMessage,
     generateWAMessageFromContent
 } from '@whiskeysockets/baileys';
-import { safelyResponse } from '#core/response.js';
+import {
+    safelyResponse,
+    marcarLeidoSeguro,
+    actualizarPresenciaSegura
+} from '#core/response.js';
 import { asegurarVideoCompatibleWhatsApp } from '#core/videoNormalize.js';
 import { ejecutarEnColaDescarga, ColaDescargasLlenaError } from '#core/downloadQueue.js';
 
@@ -295,8 +299,8 @@ export const twitterCmd = {
         const plantillaSalida = path.join(TEMP_DIR, `${idArchivo}.%(ext)s`);
 
         try {
-            await sock.readMessages([msg.key]);
-            await sock.sendPresenceUpdate('composing', chatId);
+            await marcarLeidoSeguro(sock, msg);
+            await actualizarPresenciaSegura(sock, chatId, 'composing');
 
             // 1. Fotos: ligeras y sin ffmpeg, salen directo sin ocupar la cola pesada
             const packImagenes = await obtenerImagenesTweet(tweetId);
@@ -309,7 +313,7 @@ export const twitterCmd = {
 
                 if (descargadas.length > 0) {
                     const caption = (packImagenes.texto || 'Imagen de X').slice(0, 1000);
-                    await sock.sendPresenceUpdate('paused', chatId);
+                    await actualizarPresenciaSegura(sock, chatId, 'paused');
 
                     if (descargadas.length === 1) {
                         await sock.sendMessage(
@@ -376,7 +380,7 @@ export const twitterCmd = {
 
                 const duracion = Number(durRaw);
                 if (Number.isFinite(duracion) && duracion > MAX_DURATION_SEC) {
-                    await sock.sendPresenceUpdate('paused', chatId);
+                    await actualizarPresenciaSegura(sock, chatId, 'paused');
                     await safelyResponse(
                         sock,
                         msg,
@@ -389,7 +393,7 @@ export const twitterCmd = {
                 const tamanoEstimado = Number(sizeRaw);
                 if (Number.isFinite(tamanoEstimado) && tamanoEstimado > MAX_SIZE_BYTES) {
                     const mb = (tamanoEstimado / (1024 * 1024)).toFixed(1);
-                    await sock.sendPresenceUpdate('paused', chatId);
+                    await actualizarPresenciaSegura(sock, chatId, 'paused');
                     await safelyResponse(
                         sock,
                         msg,
@@ -420,7 +424,7 @@ export const twitterCmd = {
                 );
 
                 if (!archivoDescargado) {
-                    await sock.sendPresenceUpdate('paused', chatId);
+                    await actualizarPresenciaSegura(sock, chatId, 'paused');
                     await safelyResponse(
                         sock,
                         msg,
@@ -434,7 +438,7 @@ export const twitterCmd = {
                 const statOriginal = await fs.stat(rutaOriginal);
 
                 if (statOriginal.size > MAX_SIZE_BYTES) {
-                    await sock.sendPresenceUpdate('paused', chatId);
+                    await actualizarPresenciaSegura(sock, chatId, 'paused');
                     await safelyResponse(
                         sock,
                         msg,
@@ -454,7 +458,7 @@ export const twitterCmd = {
 
                 const statFinal = await fs.stat(rutaNormalizada);
                 if (!statFinal.size || statFinal.size > MAX_SIZE_BYTES) {
-                    await sock.sendPresenceUpdate('paused', chatId);
+                    await actualizarPresenciaSegura(sock, chatId, 'paused');
                     await safelyResponse(
                         sock,
                         msg,
@@ -466,7 +470,7 @@ export const twitterCmd = {
 
                 const titulo = (tituloRaw && tituloRaw !== 'NA' ? tituloRaw : esGif ? 'GIF de X' : 'Video de X').slice(0, 120);
 
-                await sock.sendPresenceUpdate('paused', chatId);
+                await actualizarPresenciaSegura(sock, chatId, 'paused');
                 await sock.sendMessage(
                     chatId,
                     {
@@ -482,7 +486,7 @@ export const twitterCmd = {
                 );
             });
         } catch (error) {
-            await sock.sendPresenceUpdate('paused', chatId).catch(() => {});
+            await actualizarPresenciaSegura(sock, chatId, 'paused');
             if (error instanceof ColaDescargasLlenaError) {
                 await safelyResponse(
                     sock,

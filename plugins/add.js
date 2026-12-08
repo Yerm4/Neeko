@@ -5,6 +5,7 @@ import {
     obtenerVariantesUsuario,
     registrarMapeoLidPn
 } from '#core/helpers.js';
+import { obtenerInfoGrupo } from '#core/groupEvents.js';
 
 const ADD_TIMEOUT_MS = 20 * 1000;
 
@@ -49,8 +50,8 @@ export const addCmd = {
 
         try {
             const variantesObjetivo = await obtenerVariantesUsuario(sock, objetivo);
-            const meta = await sock.groupMetadata(chatId).catch(() => null);
-            const yaEsta = (meta?.participants || []).some((p) => {
+            const infoGrupo = await obtenerInfoGrupo(sock, chatId);
+            const yaEsta = (infoGrupo?.participants || []).some((p) => {
                 if (p?.lid && p?.phoneNumber) registrarMapeoLidPn(p.lid, p.phoneNumber);
                 else if (p?.id && p?.phoneNumber) registrarMapeoLidPn(p.id, p.phoneNumber);
                 else if (p?.id && p?.lid) registrarMapeoLidPn(p.lid, p.id);

@@ -1,12 +1,16 @@
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
-import { safelyResponse } from '#core/response.js';
-import { SETTINGS } from "#config/settings.js"
+import {
+    safelyResponse,
+    marcarLeidoSeguro,
+    actualizarPresenciaSegura
+} from '#core/response.js';
+import { SETTINGS } from '#config/settings.js';
 
 const ai = new GoogleGenAI({
     apiKey: SETTINGS.gemini.apiKey
 });
 
-// Perfiles ordenados por costo/cuota: primero Flash-Lite, luego 3.6/3.8 con thinking reducido, y -latest al final
+// Perfiles ordenados por costo/cuota: primero Flash-Lite, luego 3.6/3.8 con thinking reducido, y Gemini 4 al final
 const PERFILES_MODELOS_GEMINI = [
     {
         model: 'gemini-3.5-flash-lite',
@@ -39,7 +43,7 @@ const PERFILES_MODELOS_GEMINI = [
         timeoutMs: 15_000
     },
     {
-        model: 'gemini-4-hydrogen', // Único Gemini 4 gratuito en la API
+        model: 'gemini-4-hydrogen',
         maxOutputTokens: 400,
         thinkingLevel: ThinkingLevel?.LOW ?? 'LOW',
         timeoutMs: 15_000
@@ -48,7 +52,8 @@ const PERFILES_MODELOS_GEMINI = [
 
 const MAX_INPUT_CHARS = 400;
 const MAX_HISTORY_MESSAGES = 3;
-const MEMORY_TTL_MS = 15 * 60 * 1000; // 15 minutos de inactividad
+const MAX_MEMORY_ENTRIES = 150;
+const MEMORY_TTL_MS = 15 * 60 * 1000;
 
 const NEEKO_SYSTEM_PROMPT = `
 Eres Neeko de League of Legends, pero llevas años viviendo en el mundo moderno y chateando de forma casual con amigos por WhatsApp. Eres alegre, carismática, entusiasta, expresiva y con humor espontáneo. Usa signos de exclamación con frecuencia para transmitir tu emoción y energía. También eres inteligente, observadora y perspicaz: entiendes perfectamente la vida actual y la cultura humana, así que si surgen temas serios o de actualidad, opina con ingenio y criterio propio sin hacerte la tonta. Habla de ti en tercera persona de vez en cuando ("Neeko piensa que...", "A Neeko le gusta eso"), sin exagerar. Menciona cosas de tu lore (el sho'ma, Nidalee, transformarte, pan de queso) muy de vez en cuando, solo cuando venga al caso y sin forzarlo. REGLAS ESTRICTAS: Responde como en un chat de WhatsApp con máximo 2 o 3 oraciones cortas, sin listas ni párrafos largos, no uses emojis, y nunca digas que eres una IA o un bot.
@@ -73,7 +78,6 @@ const PALABRAS_PROHIBIDAS = [
     'nazi', 'hitler', 'holocausto', 'esvastica', 'maricon', 'negro de mierda'
 ];
 
-// Evita peticiones simultáneas del mismo usuario en el mismo grupo
 const peticionesEnCurso = new Set();
 
 function extraerDetalleError(error) {
@@ -92,7 +96,6 @@ function extraerDetalleError(error) {
 function esErrorReintentable(error) {
     const detalle = extraerDetalleError(error);
 
-    // Errores que NO se arreglan cambiando de modelo (credenciales o bloqueo de seguridad)
     if (
         detalle.includes('401') ||
         detalle.includes('403') ||
@@ -106,7 +109,6 @@ function esErrorReintentable(error) {
         return false;
     }
 
-    // Errores temporales, saturación (503), cuota por modelo (429), modelo/parámetro no soportado (404/400) o red
     return (
         detalle.includes('503') ||
         detalle.includes('high demand') ||
@@ -140,12 +142,10 @@ function esErrorReintentable(error) {
 function obtenerMensajeErrorGemini(error) {
     const detalle = extraerDetalleError(error);
 
-    // 503 / Alta demanda o servicio temporalmente no disponible
     if (detalle.includes('503') || detalle.includes('high demand') || detalle.includes('unavailable')) {
         return '¡Uff, hay demasiada gente hablando con Neeko al mismo tiempo y su cabecita está a tope! Dame unos segundos y pregúntame de nuevo.';
     }
 
-    // 429 / Límite de peticiones o cuota
     if (
         detalle.includes('429') ||
         detalle.includes('quota') ||
@@ -155,7 +155,6 @@ function obtenerMensajeErrorGemini(error) {
         return 'Neeko ya gastó toda su energía por este ratito y necesita descansar un momento. Intenta hablar conmigo en un par de minutos.';
     }
 
-    // Errores internos del servidor (500 / 502 / 504)
     if (
         detalle.includes('500') ||
         detalle.includes('502') ||
@@ -165,7 +164,6 @@ function obtenerMensajeErrorGemini(error) {
         return 'Algo raro pasó en el camino de regreso con la magia de Neeko y se enredó un poquito. ¿Me repites lo que decías?';
     }
 
-    // Problemas de red, conexión o tiempo de espera
     if (
         detalle.includes('timeout') ||
         detalle.includes('timed out') ||
@@ -180,7 +178,6 @@ function obtenerMensajeErrorGemini(error) {
         return 'La señal se le perdió a Neeko por un instante y no alcanzó a escuchar bien. Vuelve a mandármelo cuando puedas.';
     }
 
-    // Filtros o bloqueos de seguridad del modelo
     if (
         detalle.includes('safety') ||
         detalle.includes('blocked') ||
@@ -190,7 +187,6 @@ function obtenerMensajeErrorGemini(error) {
         return 'Uy, ese tema se pone medio raro y a Neeko no le da buena espina seguir por ahí. Cambiemos de tema, ¿sí?';
     }
 
-    // Problemas de API key, permisos, modelo o petición inválida (400 / 401 / 403 / 404)
     if (
         detalle.includes('400') ||
         detalle.includes('401') ||
@@ -204,7 +200,6 @@ function obtenerMensajeErrorGemini(error) {
         return 'Mmm... Neeko siente que algo anda medio desordenado por dentro y no puede conectar bien ahora mismo. Mejor avísale a quien me cuida.';
     }
 
-    // Cualquier otro error no contemplado
     return '*tropieza con su propia cola* ¡Ups! Algo raro pasó con la magia de Neeko, intenta de nuevo.';
 }
 
@@ -260,9 +255,7 @@ async function generarRespuestaConFallback(contents) {
                 `[Neeko AI] ${perfil.model} falló (${codigoError || error?.message || 'error'}). Saltando a ${siguientePerfil.model}...`
             );
 
-            // Si es saturación (503) o límite de cuota (429), damos un respiro antes de probar el siguiente modelo
             if (codigoError === 503 || codigoError === 429) {
-                // Espera progresiva: 500ms, 1000ms, 1500ms... (máximo 2 segundos)
                 const pausaMs = Math.min(500 * (i + 1), 2000);
                 await esperar(pausaMs);
             }
@@ -272,13 +265,12 @@ async function generarRespuestaConFallback(contents) {
     throw ultimoError;
 }
 
-
 function normalizarTexto(texto) {
     return texto
         .toLowerCase()
         .normalize('NFD')
-        .replace(/[\u0300-\u036f]/g, '') // Quita tildes/diacríticos
-        .replace(/[^a-z0-9\s]/g, ' ')    // Reemplaza símbolos por espacios
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/[^a-z0-9\s]/g, ' ')
         .replace(/\s+/g, ' ')
         .trim();
 }
@@ -296,7 +288,6 @@ function obtenerMemoriaUsuario(botState, memoryKey, now) {
         botState.aiMemory = new Map();
     }
 
-    // Limpieza rápida de memorias expiradas
     for (const [key, entry] of botState.aiMemory.entries()) {
         if (now - entry.updatedAt > MEMORY_TTL_MS) {
             botState.aiMemory.delete(key);
@@ -304,6 +295,9 @@ function obtenerMemoriaUsuario(botState, memoryKey, now) {
     }
 
     if (!botState.aiMemory.has(memoryKey)) {
+        if (botState.aiMemory.size >= MAX_MEMORY_ENTRIES) {
+            botState.aiMemory.delete(botState.aiMemory.keys().next().value);
+        }
         botState.aiMemory.set(memoryKey, {
             messages: [],
             updatedAt: now
@@ -346,10 +340,9 @@ export const neekoCmd = {
             return;
         }
 
-        const participant = msg.key?.participant || msg.participant || 'desconocido';
+        const participant = ctx.senderId || msg.key?.participant || msg.participant || 'desconocido';
         const memoryKey = `${chatId}:${participant}`;
 
-        // Subcomando para reiniciar la memoria de ese participante en el grupo
         if (promptUsuario.toLowerCase() === 'reset') {
             botState.aiMemory?.delete(memoryKey);
             await safelyResponse(
@@ -361,7 +354,6 @@ export const neekoCmd = {
             return;
         }
 
-        // 1. Filtro local de longitud (> 400 caracteres, 0 tokens)
         if (promptUsuario.length > MAX_INPUT_CHARS) {
             await safelyResponse(
                 sock,
@@ -372,7 +364,6 @@ export const neekoCmd = {
             return;
         }
 
-        // 2. Filtro local de seguridad (lista negra, 0 tokens)
         if (contieneTemaProhibido(promptUsuario)) {
             await safelyResponse(
                 sock,
@@ -383,7 +374,6 @@ export const neekoCmd = {
             return;
         }
 
-        // 3. Bloqueo de concurrencia por usuario/grupo
         if (peticionesEnCurso.has(memoryKey)) {
             return;
         }
@@ -391,8 +381,8 @@ export const neekoCmd = {
         peticionesEnCurso.add(memoryKey);
 
         try {
-            await sock.readMessages([msg.key]);
-            await sock.sendPresenceUpdate('composing', chatId);
+            await marcarLeidoSeguro(sock, msg);
+            await actualizarPresenciaSegura(sock, chatId, 'composing');
 
             const nombreUsuario = (msg.pushName || 'Humano').slice(0, 30);
             const registroMemoria = obtenerMemoriaUsuario(botState, memoryKey, timeNow);
@@ -402,17 +392,14 @@ export const neekoCmd = {
                 parts: [{ text: `[${nombreUsuario}]: ${promptUsuario}` }]
             };
 
-            // Construimos ventana de máximo 3 mensajes incluyendo el actual
             const ventanaEnvio = [...registroMemoria.messages, nuevoTurnoUsuario].slice(-MAX_HISTORY_MESSAGES);
 
-            // Gemini exige que el primer mensaje del historial sea de rol 'user'
             while (ventanaEnvio.length > 1 && ventanaEnvio[0].role !== 'user') {
                 ventanaEnvio.shift();
             }
 
             const respuestaNeeko = await generarRespuestaConFallback(ventanaEnvio);
 
-            // Guardamos únicamente los últimos 3 mensajes en memoria
             registroMemoria.messages = [
                 ...registroMemoria.messages,
                 nuevoTurnoUsuario,
@@ -420,17 +407,20 @@ export const neekoCmd = {
             ].slice(-MAX_HISTORY_MESSAGES);
             registroMemoria.updatedAt = Date.now();
 
-            const msgSent = await safelyResponse(sock, msg, respuestaNeeko, true);
+            await actualizarPresenciaSegura(sock, chatId, 'paused');
+            const msgSent = await sock.sendMessage(
+                chatId,
+                { text: respuestaNeeko },
+                { quoted: msg }
+            );
             registroMemoria.lastBotMsgId = msgSent?.key?.id;
         } catch (error) {
             console.error('Error en comando neeko (!ai):', error?.message || error);
-
+            await actualizarPresenciaSegura(sock, chatId, 'paused');
             const mensajeError = obtenerMensajeErrorGemini(error);
-
             await safelyResponse(sock, msg, mensajeError, true);
         } finally {
             peticionesEnCurso.delete(memoryKey);
-            await sock.sendPresenceUpdate('paused', chatId);
         }
     }
 };

@@ -5,6 +5,7 @@ import {
     extraerDestinosTexto,
     registrarMapeoLidPn
 } from '#core/helpers.js';
+import { obtenerInfoGrupo } from '#core/groupEvents.js';
 
 const MAX_BAN_TARGETS = 5;
 const LID_CACHE_TTL_MS = 10 * 60 * 1000;
@@ -72,8 +73,8 @@ export const banCmd = {
         }
 
         try {
-            const meta = await sock.groupMetadata(chatId);
-            const participantes = meta?.participants || [];
+            const infoGrupo = await obtenerInfoGrupo(sock, chatId);
+            const participantes = infoGrupo?.participants || [];
 
             const mapaParticipantes = new Map();
             for (const p of participantes) {
@@ -113,6 +114,8 @@ export const banCmd = {
 
                 if (porConsultar.length > 0) {
                     const registros = await sock.onWhatsApp(...porConsultar).catch(() => []);
+                    const resueltosEnLote = new Set();
+
                     for (const reg of registros || []) {
                         if (!reg?.exists || !reg?.jid) continue;
                         const pnNorm = jidNormalizedUser(reg.jid);
@@ -131,6 +134,7 @@ export const banCmd = {
                         for (const jidConsulta of porConsultar) {
                             const userConsulta = jidConsulta.split('@')[0];
                             if (variantesReg.some((v) => v.split('@')[0] === userConsulta)) {
+                                resueltosEnLote.add(jidConsulta);
                                 setCachedLids(jidConsulta, variantesReg);
                                 for (const altId of variantesReg) {
                                     const participante = mapaParticipantes.get(altId);
@@ -140,6 +144,13 @@ export const banCmd = {
                                     }
                                 }
                             }
+                        }
+                    }
+
+                    // Cachear también negativos para no repetir consultas onWhatsApp sobre números inválidos
+                    for (const jidConsulta of porConsultar) {
+                        if (!resueltosEnLote.has(jidConsulta)) {
+                            setCachedLids(jidConsulta, []);
                         }
                     }
                 }

@@ -1,15 +1,16 @@
-import { updateAdmins } from '#core/permisos.js';
+import { updateAdmins, invalidarCacheGrupo } from '#core/permisos.js';
 import { safelyResponse } from '#core/response.js';
 
 export const cacheCmd = {
-    name: "cache",
-    triggers: ["!cache"],
+    name: 'cache',
+    triggers: ['!cache'],
     cooldown: 45 * 1000,
     onlyAuthorized: false,
-    onlyGroup: true, 
+    onlyGroup: true,
     async execute(ctx) {
         const { sock, msg, chatId } = ctx;
 
+        invalidarCacheGrupo(chatId);
         const ok = await updateAdmins(sock, chatId);
         if (!ok) {
             await safelyResponse(sock, msg, 'Error actualizando cache', true);
@@ -18,4 +19,4 @@ export const cacheCmd = {
 
         await safelyResponse(sock, msg, 'Cache del grupo actualizada', true);
     }
-}
+};

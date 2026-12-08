@@ -3,10 +3,14 @@ import { promisify } from 'node:util';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import { downloadMediaMessage } from '@whiskeysockets/baileys';
+import { downloadMediaMessage, jidNormalizedUser } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import WebP from 'node-webpmux';
-import { safelyResponse } from '#core/response.js';
+import {
+    safelyResponse,
+    marcarLeidoSeguro,
+    actualizarPresenciaSegura
+} from '#core/response.js';
 import { getContextInfo, extraerContenidoMensaje } from '#core/helpers.js';
 import { esWebpAnimado } from '#core/stickerExif.js';
 import { obtenerAudioStickerPorBuffer } from '#core/database.js';
@@ -142,13 +146,26 @@ export const toVidCmd = {
         const mp4Path = path.join(tempDir, 'salida.mp4');
 
         try {
-            await sock.readMessages([msg.key]);
-            await sock.sendPresenceUpdate('composing', chatId);
+            await marcarLeidoSeguro(sock, msg);
+            await actualizarPresenciaSegura(sock, chatId, 'composing');
+
+            const quotedParticipant = ctxInfo.participant ? jidNormalizedUser(ctxInfo.participant) : '';
+            const selfIds = new Set(
+                [
+                    ...(sock.neekoIds || []),
+                    sock.neekoJid,
+                    sock.neekoLid,
+                    sock.user?.id ? jidNormalizedUser(sock.user.id) : null,
+                    sock.user?.lid ? jidNormalizedUser(sock.user.lid) : null,
+                    sock.user?.phoneNumber ? jidNormalizedUser(sock.user.phoneNumber) : null
+                ].filter(Boolean)
+            );
+            const isFromMe = Boolean(quotedParticipant && selfIds.has(quotedParticipant));
 
             const msgParaDescargar = {
                 key: {
                     remoteJid: chatId,
-                    fromMe: false,
+                    fromMe: isFromMe,
                     id: ctxInfo.stanzaId,
                     participant: ctxInfo.participant
                 },
@@ -166,7 +183,7 @@ export const toVidCmd = {
             );
 
             if (!esContenedorWebp(webpBuffer)) {
-                await sock.sendPresenceUpdate('paused', chatId);
+                await actualizarPresenciaSegura(sock, chatId, 'paused');
                 await safelyResponse(
                     sock,
                     msg,
@@ -177,7 +194,7 @@ export const toVidCmd = {
             }
 
             if (!esWebpAnimado(webpBuffer) && !stickerCitado.isAnimated) {
-                await sock.sendPresenceUpdate('paused', chatId);
+                await actualizarPresenciaSegura(sock, chatId, 'paused');
                 await safelyResponse(
                     sock,
                     msg,
@@ -274,7 +291,7 @@ export const toVidCmd = {
             });
 
             const videoBuffer = await fs.readFile(mp4Path);
-            await sock.sendPresenceUpdate('paused', chatId);
+            await actualizarPresenciaSegura(sock, chatId, 'paused');
 
             await sock.sendMessage(
                 chatId,
@@ -287,7 +304,7 @@ export const toVidCmd = {
             );
         } catch (error) {
             console.error('Error en comando !tovid:', error?.stderr || error);
-            await sock.sendPresenceUpdate('paused', chatId);
+            await actualizarPresenciaSegura(sock, chatId, 'paused');
             await safelyResponse(
                 sock,
                 msg,

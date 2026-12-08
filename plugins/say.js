@@ -1,9 +1,35 @@
-﻿import { downloadMediaMessage } from '@whiskeysockets/baileys';
+﻿import { downloadMediaMessage, jidNormalizedUser } from '@whiskeysockets/baileys';
 import pino from 'pino';
-import { safelyResponse } from '#core/response.js';
-import { extractQuotedText, getContextInfo } from '#core/helpers.js';
+import {
+    safelyResponse,
+    marcarLeidoSeguro,
+    actualizarPresenciaSegura
+} from '#core/response.js';
+import {
+    extractQuotedText,
+    getContextInfo,
+    extraerContenidoMensaje
+} from '#core/helpers.js';
 
 const loggerDescarga = pino({ level: 'silent' });
+
+function esMensajePropioCitado(sock, ctxInfo) {
+    const quotedParticipant = ctxInfo?.participant ? jidNormalizedUser(ctxInfo.participant) : '';
+    if (!quotedParticipant) return false;
+
+    const selfIds = new Set(
+        [
+            ...(sock.neekoIds || []),
+            sock.neekoJid,
+            sock.neekoLid,
+            sock.user?.id ? jidNormalizedUser(sock.user.id) : null,
+            sock.user?.lid ? jidNormalizedUser(sock.user.lid) : null,
+            sock.user?.phoneNumber ? jidNormalizedUser(sock.user.phoneNumber) : null
+        ].filter(Boolean)
+    );
+
+    return selfIds.has(quotedParticipant);
+}
 
 export const sayCmd = {
     name: 'say',
@@ -16,22 +42,27 @@ export const sayCmd = {
         const { sock, msg, chatId, rawText } = ctx;
         const contextInfo = getContextInfo(msg);
         const quotedMsg = contextInfo?.quotedMessage;
+        const contenidoCitado = quotedMsg ? extraerContenidoMensaje(quotedMsg) : {};
 
         // 1. Sticker citado: se reenvía directamente e ignora cualquier texto tras !say
-        const stickerMsg = quotedMsg?.stickerMessage;
+        const stickerMsg =
+            contenidoCitado.stickerMessage ||
+            contenidoCitado.lottieStickerMessage?.message?.stickerMessage ||
+            null;
+
         if (stickerMsg) {
             try {
-                await sock.readMessages([msg.key]);
-                await sock.sendPresenceUpdate('composing', chatId);
+                await marcarLeidoSeguro(sock, msg);
+                await actualizarPresenciaSegura(sock, chatId, 'composing');
 
                 const msgParaDescargar = {
                     key: {
                         remoteJid: chatId,
-                        fromMe: false,
+                        fromMe: esMensajePropioCitado(sock, contextInfo),
                         id: contextInfo.stanzaId,
                         participant: contextInfo.participant
                     },
-                    message: quotedMsg
+                    message: { ...quotedMsg, stickerMessage: stickerMsg }
                 };
 
                 const bufferSticker = await downloadMediaMessage(
@@ -44,14 +75,14 @@ export const sayCmd = {
                     }
                 );
 
-                await sock.sendPresenceUpdate('paused', chatId);
+                await actualizarPresenciaSegura(sock, chatId, 'paused');
                 await sock.sendMessage(chatId, {
                     sticker: bufferSticker,
                     mimetype: stickerMsg?.mimetype || 'image/webp'
                 });
             } catch (error) {
                 console.error('Error en comando say (sticker):', error);
-                await sock.sendPresenceUpdate('paused', chatId);
+                await actualizarPresenciaSegura(sock, chatId, 'paused');
                 await safelyResponse(sock, msg, 'No pude reenviar el sticker.', true);
             }
             return;
@@ -62,23 +93,23 @@ export const sayCmd = {
         const typedText = coinc ? coinc[1].trim().replace(/^!+\s*/, '') : '';
 
         // 2. Imagen citada (activo)
-        const imageMsg = quotedMsg?.imageMessage;
+        const imageMsg = contenidoCitado.imageMessage;
         if (imageMsg) {
             const quotedCaption = (imageMsg?.caption || '').trim();
             const finalCaption = typedText || quotedCaption;
 
             try {
-                await sock.readMessages([msg.key]);
-                await sock.sendPresenceUpdate('composing', chatId);
+                await marcarLeidoSeguro(sock, msg);
+                await actualizarPresenciaSegura(sock, chatId, 'composing');
 
                 const msgParaDescargar = {
                     key: {
                         remoteJid: chatId,
-                        fromMe: false,
+                        fromMe: esMensajePropioCitado(sock, contextInfo),
                         id: contextInfo.stanzaId,
                         participant: contextInfo.participant
                     },
-                    message: quotedMsg
+                    message: { ...quotedMsg, imageMessage: imageMsg }
                 };
 
                 const bufferMedia = await downloadMediaMessage(
@@ -91,7 +122,7 @@ export const sayCmd = {
                     }
                 );
 
-                await sock.sendPresenceUpdate('paused', chatId);
+                await actualizarPresenciaSegura(sock, chatId, 'paused');
                 await sock.sendMessage(chatId, {
                     image: bufferMedia,
                     mimetype: imageMsg?.mimetype || 'image/jpeg',
@@ -99,59 +130,13 @@ export const sayCmd = {
                 });
             } catch (error) {
                 console.error('Error en comando say (imagen):', error);
-                await sock.sendPresenceUpdate('paused', chatId);
+                await actualizarPresenciaSegura(sock, chatId, 'paused');
                 await safelyResponse(sock, msg, 'No pude reenviar la imagen.', true);
             }
             return;
         }
 
-        /*
-        // 3. Video citado (comentado hasta tener una mejor estrategia para videos)
-        const videoMsg = quotedMsg?.videoMessage;
-        if (videoMsg) {
-            const quotedCaption = (videoMsg?.caption || '').trim();
-            const finalCaption = typedText || quotedCaption;
-
-            try {
-                await sock.readMessages([msg.key]);
-                await sock.sendPresenceUpdate('composing', chatId);
-
-                const msgParaDescargar = {
-                    key: {
-                        remoteJid: chatId,
-                        fromMe: false,
-                        id: contextInfo.stanzaId,
-                        participant: contextInfo.participant
-                    },
-                    message: quotedMsg
-                };
-
-                const bufferMedia = await downloadMediaMessage(
-                    msgParaDescargar,
-                    'buffer',
-                    {},
-                    {
-                        logger: loggerDescarga,
-                        reuploadRequest: sock.updateMediaMessage
-                    }
-                );
-
-                await sock.sendPresenceUpdate('paused', chatId);
-                await sock.sendMessage(chatId, {
-                    video: bufferMedia,
-                    mimetype: videoMsg?.mimetype || 'video/mp4',
-                    ...(finalCaption ? { caption: finalCaption } : {})
-                });
-            } catch (error) {
-                console.error('Error en comando say (video):', error);
-                await sock.sendPresenceUpdate('paused', chatId);
-                await safelyResponse(sock, msg, 'No pude reenviar el video.', true);
-            }
-            return;
-        }
-        */
-
-        // 4. Texto citado o texto directo en !say
+        // 3. Texto citado o texto directo en !say
         const quotedText = extractQuotedText(msg);
         const finalMessage = typedText || quotedText;
 

@@ -343,6 +343,14 @@ async function startNeeko() {
             return sent;
         };
 
+        const origRelayMessage = sock.relayMessage.bind(sock);
+        sock.relayMessage = async (jid, message, options) => {
+            if (options?.messageId && message) {
+                rememberSentMessage({ remoteJid: jid, id: options.messageId, fromMe: true }, message);
+            }
+            return await origRelayMessage(jid, message, options);
+        };
+
         globalSock = sock;
 
         sock.ev.on('creds.update', () => {
@@ -460,7 +468,7 @@ async function startNeeko() {
             }
         });
 
-        sock.ev.on('messages.upsert', async ({ messages, type }) => {
+        sock.ev.on('messages.upsert', ({ messages, type }) => {
             if (globalSock !== sock) return;
             lastActivityAt = Date.now();
             diagUpsert(type, messages);
@@ -562,7 +570,7 @@ async function startNeeko() {
                     const timeNow = Date.now();
                     console.log(`Mensaje en ${chatId}: ${rawText}`);
 
-                    await processCmd({
+                    processCmd({
                         sock,
                         msg,
                         chatId,
@@ -571,11 +579,16 @@ async function startNeeko() {
                         timeNow,
                         botState,
                         quotedMsgId
-                    });
+                    })
+                        .catch((error) => {
+                            rawError('Error procesando mensaje entrante:', error);
+                        })
+                        .finally(() => {
+                            inFlightMsgIds.delete(msgId);
+                        });
                 } catch (error) {
-                    rawError('Error procesando mensaje entrante:', error);
-                } finally {
                     if (msgId) inFlightMsgIds.delete(msgId);
+                    rawError('Error filtrando mensaje entrante:', error);
                 }
             }
         });
@@ -609,7 +622,7 @@ async function shutdownNeeko() {
         closeAuthDb();
         closeBotDb();
         process.exit(0);
-    }, 2000);
+    }, 2500);
 
     if (reconnectTimer) {
         clearTimeout(reconnectTimer);
@@ -631,6 +644,7 @@ async function shutdownNeeko() {
                 await globalSock.sendMessage(admin, {
                     text: `*${SETTINGS.botName} apagada*`
                 });
+                await sleep(400);
             }
         } catch (error) {
             console.log('No se pudo enviar el aviso de apagado:', error.message);

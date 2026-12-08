@@ -11,6 +11,7 @@ import {
     unmuteUser,
     getMutedList
 } from '#core/mute.js';
+import { obtenerInfoGrupo } from '#core/groupEvents.js';
 
 const DEFAULT_MUTE_MS = 10 * 60 * 1000;
 const MAX_MUTE_MS = 30 * 60 * 1000;
@@ -80,8 +81,8 @@ function extraerObjetivoRaw(msg) {
 }
 
 async function resolverParticipanteGrupo(sock, chatId, targetNorm) {
-    const meta = await sock.groupMetadata(chatId);
-    const participantes = meta?.participants || [];
+    const infoGrupo = await obtenerInfoGrupo(sock, chatId);
+    const participantes = infoGrupo?.participants || [];
     const targetVariantes = await obtenerVariantesUsuario(sock, targetNorm);
 
     for (const p of participantes) {
@@ -165,7 +166,7 @@ export const muteCmd = {
 
             const owners = new Set();
             for (const ownerRaw of SETTINGS.adminJids || []) {
-                if (!ownerRaw) continue;
+                if (!ownerRaw || ownerRaw.endsWith('@g.us')) continue;
                 const ownerVars = await obtenerVariantesUsuario(sock, ownerRaw);
                 for (const v of ownerVars.jids) owners.add(v);
             }

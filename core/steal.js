@@ -1,6 +1,10 @@
 import { downloadMediaMessage, jidNormalizedUser } from '@whiskeysockets/baileys';
 import pino from 'pino';
-import { safelyResponse } from '#core/response.js';
+import {
+    safelyResponse,
+    marcarLeidoSeguro,
+    actualizarPresenciaSegura
+} from '#core/response.js';
 import {
     getContextInfo,
     extraerContenidoMensaje,
@@ -73,8 +77,8 @@ export async function robarSticker(ctx, { ctxInfo, mensajeCitado, stickerCitado 
     const loggerDescarga = pino({ level: 'silent' });
 
     try {
-        await sock.readMessages([msg.key]);
-        await sock.sendPresenceUpdate('composing', chatId);
+        await marcarLeidoSeguro(sock, msg);
+        await actualizarPresenciaSegura(sock, chatId, 'composing');
 
         const quotedParticipant = ctxInfo.participant ? jidNormalizedUser(ctxInfo.participant) : '';
         const selfIds = new Set(
@@ -178,7 +182,7 @@ export async function robarSticker(ctx, { ctxInfo, mensajeCitado, stickerCitado 
             audioDuration: audioDuration || null
         });
 
-        await sock.sendPresenceUpdate('paused', chatId);
+        await actualizarPresenciaSegura(sock, chatId, 'paused');
 
         if (audioBuffer) {
             try {
@@ -199,7 +203,7 @@ export async function robarSticker(ctx, { ctxInfo, mensajeCitado, stickerCitado 
         );
     } catch (error) {
         console.error('Error al robar sticker:', error);
-        await sock.sendPresenceUpdate('paused', chatId);
+        await actualizarPresenciaSegura(sock, chatId, 'paused');
         await safelyResponse(
             sock,
             msg,

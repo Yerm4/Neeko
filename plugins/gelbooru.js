@@ -1,7 +1,9 @@
 import { SETTINGS } from '#config/settings.js';
-import { safelyResponse } from '#core/response.js';
-
-const COOLDOWN = 5 * 1000
+import {
+    safelyResponse,
+    marcarLeidoSeguro,
+    actualizarPresenciaSegura
+} from '#core/response.js';
 
 const EXTENSIONES_IMAGEN = ['.jpg', '.jpeg', '.png', '.webp'];
 
@@ -42,25 +44,25 @@ function detectarMimetypeYValidez(buffer) {
 }
 
 export const gelbooruCmd = {
-    name: "gelbooru",
-    triggers: ["!gb", "!gelbooru"],
+    name: 'gelbooru',
+    triggers: ['!gb', '!gelbooru'],
     cooldown: 8 * 1000,
     onlyAuthorized: false,
     onlyGroup: false,
     async execute(ctx) {
-        const { sock, msg, chatId, rawText} = ctx
-        const { apiKey, userId } = SETTINGS.gelbooru || {}
+        const { sock, msg, chatId, rawText } = ctx;
+        const { apiKey, userId } = SETTINGS.gelbooru || {};
         if (!apiKey || !userId) {
             await safelyResponse(sock, msg, 'Archivo .env falta.', true);
             return;
         }
-        const isGroup = Boolean(chatId.endsWith('@g.us'))
+        const isGroup = Boolean(chatId.endsWith('@g.us'));
 
         const baseText = rawText.replace(/^!(?:gelbooru|gb)\s*/i, '').trim();
 
         const tags = isGroup
-        ? `${baseText.replace(/rating:\S+/gi, '').trim()} rating:general sort:random`.trim()
-        : `${baseText} sort:random`.trim();
+            ? `${baseText.replace(/rating:\S+/gi, '').trim()} rating:general sort:random`.trim()
+            : `${baseText} sort:random`.trim();
 
         const endpoint = new URL('/index.php', 'https://gelbooru.com');
         endpoint.search = new URLSearchParams({
@@ -73,14 +75,15 @@ export const gelbooruCmd = {
             api_key: apiKey,
             user_id: userId
         }).toString();
+
         try {
-            await sock.readMessages([msg.key]);
-            await sock.sendPresenceUpdate('composing', chatId);
+            await marcarLeidoSeguro(sock, msg);
+            await actualizarPresenciaSegura(sock, chatId, 'composing');
 
             const resApi = await fetch(endpoint, {
                 headers: {
                     'User-Agent': 'Mozilla/5.0',
-                    'Referer': 'https://gelbooru.com/'
+                    Referer: 'https://gelbooru.com/'
                 }
             });
 
@@ -93,7 +96,7 @@ export const gelbooruCmd = {
             const soloImagenes = posts.filter((p) => esImagenSoportada(p?.file_url));
 
             if (soloImagenes.length === 0) {
-                await sock.sendPresenceUpdate('paused', chatId);
+                await actualizarPresenciaSegura(sock, chatId, 'paused');
                 await safelyResponse(
                     sock,
                     msg,
@@ -108,7 +111,7 @@ export const gelbooruCmd = {
             const resImg = await fetch(elegido.file_url, {
                 headers: {
                     'User-Agent': 'Mozilla/5.0',
-                    'Referer': 'https://gelbooru.com/'
+                    Referer: 'https://gelbooru.com/'
                 }
             });
 
@@ -132,7 +135,7 @@ export const gelbooruCmd = {
                 );
             }
 
-            await sock.sendPresenceUpdate('paused', chatId);
+            await actualizarPresenciaSegura(sock, chatId, 'paused');
             await sock.sendMessage(
                 chatId,
                 {
@@ -144,7 +147,7 @@ export const gelbooruCmd = {
             );
         } catch (error) {
             console.error('Error en comando gelbooru:', error);
-            await sock.sendPresenceUpdate('paused', chatId);
+            await actualizarPresenciaSegura(sock, chatId, 'paused');
             await safelyResponse(
                 sock,
                 msg,
@@ -153,4 +156,4 @@ export const gelbooruCmd = {
             );
         }
     }
-}
+};

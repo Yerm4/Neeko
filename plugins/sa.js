@@ -4,7 +4,11 @@ import os from 'os';
 import path from 'path';
 import { downloadMediaMessage } from '@whiskeysockets/baileys';
 import pino from 'pino';
-import { safelyResponse } from '#core/response.js';
+import {
+    safelyResponse,
+    marcarLeidoSeguro,
+    actualizarPresenciaSegura
+} from '#core/response.js';
 import {
     getContextInfo,
     extraerContenidoMensaje,
@@ -280,8 +284,8 @@ export const saCmd = {
         }
 
         try {
-            await sock.readMessages([msg.key]);
-            await sock.sendPresenceUpdate('composing', chatId);
+            await marcarLeidoSeguro(sock, msg);
+            await actualizarPresenciaSegura(sock, chatId, 'composing');
 
             const msgParaDescargar = usarCitado
                 ? {
@@ -333,7 +337,7 @@ export const saCmd = {
                 audioDuration: audioResultado?.durationSec || null
             });
 
-            await sock.sendPresenceUpdate('paused', chatId);
+            await actualizarPresenciaSegura(sock, chatId, 'paused');
 
             if (!audioResultado) {
                 await sock.sendMessage(
@@ -365,7 +369,7 @@ export const saCmd = {
             }
         } catch (error) {
             console.error('Error en comando !sa:', error);
-            await sock.sendPresenceUpdate('paused', chatId);
+            await actualizarPresenciaSegura(sock, chatId, 'paused');
 
             const msgError = error?.message || '';
             let motivo = 'No pude convertir ese video a sticker con audio.';

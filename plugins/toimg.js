@@ -6,7 +6,11 @@ import os from 'node:os';
 import { downloadMediaMessage, jidNormalizedUser } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import WebP from 'node-webpmux';
-import { safelyResponse } from '#core/response.js';
+import {
+    safelyResponse,
+    marcarLeidoSeguro,
+    actualizarPresenciaSegura
+} from '#core/response.js';
 import { getContextInfo, extraerContenidoMensaje } from '#core/helpers.js';
 import { esWebpAnimado } from '#core/stickerExif.js';
 
@@ -49,8 +53,8 @@ export const toImgCmd = {
         const pngPath = path.join(tempDir, 'salida.png');
 
         try {
-            await sock.readMessages([msg.key]);
-            await sock.sendPresenceUpdate('composing', chatId);
+            await marcarLeidoSeguro(sock, msg);
+            await actualizarPresenciaSegura(sock, chatId, 'composing');
 
             const quotedParticipant = ctxInfo.participant ? jidNormalizedUser(ctxInfo.participant) : '';
             const selfIds = new Set(
@@ -111,7 +115,7 @@ export const toImgCmd = {
             );
 
             const pngBuffer = await fs.readFile(pngPath);
-            await sock.sendPresenceUpdate('paused', chatId);
+            await actualizarPresenciaSegura(sock, chatId, 'paused');
 
             await sock.sendMessage(
                 chatId,
@@ -123,7 +127,7 @@ export const toImgCmd = {
             );
         } catch (error) {
             console.error('Error en comando !toimg:', error?.stderr || error);
-            await sock.sendPresenceUpdate('paused', chatId);
+            await actualizarPresenciaSegura(sock, chatId, 'paused');
             await safelyResponse(
                 sock,
                 msg,

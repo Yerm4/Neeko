@@ -1,10 +1,16 @@
 import { jidNormalizedUser } from '@whiskeysockets/baileys';
 import { SETTINGS } from '#config/settings.js';
-import { isAllowedChat } from '#core/permisos.js';
+import { isAllowedChat, invalidarCacheGrupo } from '#core/permisos.js';
 import { getBotDb } from '#core/database.js';
 import { registrarMapeoLidPn, obtenerVariantesUsuario } from '#core/helpers.js';
 
 const METADATA_TTL_MS = 5 * 60 * 1000;
+const METADATA_ERROR_TTL_MS = 30 * 1000;
+
+// Ventana de agrupación anti-spam para ráfagas de entradas/salidas
+const BATCH_DEBOUNCE_MS = 4500;
+const BATCH_MAX_WAIT_MS = 12000;
+const MAX_MENTIONS_PER_MSG = 15;
 
 const DEFAULT_CONFIG = {
     welcome: false,
@@ -24,13 +30,25 @@ const DEFAULT_WELCOME_TEXT =
     `¡Hola {usuario}! Bienvenido/a a *{grupo}* \n` +
     `${SETTINGS.botName} está feliz de ver un sho'ma nuevo por aquí. ¡Pásala genial!`;
 
+const DEFAULT_WELCOME_TEXT_PLURAL =
+    `¡Hola {usuario}! Bienvenidos/as a *{grupo}* \n` +
+    `${SETTINGS.botName} está feliz de ver nuevos sho'ma por aquí. ¡Pásenla genial!`;
+
 const DEFAULT_GOODBYE_TEXT =
     `¡Adiós {usuario}! Se fue de *{grupo}*... \n` +
     `${SETTINGS.botName} espera que su sho'ma encuentre buen camino.`;
 
+const DEFAULT_GOODBYE_TEXT_PLURAL =
+    `¡Adiós {usuario}! Se fueron de *{grupo}*... \n` +
+    `${SETTINGS.botName} espera que sus sho'ma encuentren buen camino.`;
+
 const DEFAULT_KICK_TEXT =
     `¡{usuario} fue expulsado/a de *{grupo}*! \n` +
     `Su sho'ma no encajaba por aquí!`;
+
+const DEFAULT_KICK_TEXT_PLURAL =
+    `¡{usuario} fueron expulsados/as de *{grupo}*! \n` +
+    `Sus sho'ma no encajaban por aquí!`;
 
 const db = getBotDb();
 
@@ -54,6 +72,8 @@ const stmtUpsertGroup = db.prepare(`
 
 const gruposConfigCache = new Map();
 const metadataCache = new Map();
+const inFlightMetadata = new Map();
+const pendingBatches = new Map();
 
 export function getGroupConfig(chatId) {
     if (gruposConfigCache.has(chatId)) {
@@ -94,48 +114,79 @@ export function updateGroupConfig(chatId, patch) {
     return { ...actualizado };
 }
 
-async function obtenerInfoGrupo(sock, groupId) {
+export async function obtenerInfoGrupo(sock, groupId) {
     const now = Date.now();
     const cached = metadataCache.get(groupId);
-    if (cached && now - cached.fetchedAt < METADATA_TTL_MS) {
+    if (cached && now < cached.expiresAt) {
         return cached;
     }
 
-    try {
-        const meta = await sock.groupMetadata(groupId);
-        const participantMap = new Map(cached?.participantMap || []);
-        for (const p of meta?.participants || []) {
-            if (!p?.id) continue;
-            if (p.lid && p.phoneNumber) {
-                registrarMapeoLidPn(p.lid, p.phoneNumber);
-            } else if (p.id && p.phoneNumber) {
-                registrarMapeoLidPn(p.id, p.phoneNumber);
-            } else if (p.id && p.lid) {
-                registrarMapeoLidPn(p.lid, p.id);
-            }
+    if (inFlightMetadata.has(groupId)) {
+        return await inFlightMetadata.get(groupId);
+    }
 
-            for (const variante of [p.id, p.lid, p.phoneNumber]) {
-                if (variante) {
-                    participantMap.set(jidNormalizedUser(variante), p.id);
+    const promesa = (async () => {
+        try {
+            const meta = await sock.groupMetadata(groupId);
+            const participantMap = new Map(cached?.participantMap || []);
+            const adminIds = new Set();
+
+            for (const p of meta?.participants || []) {
+                if (!p?.id) continue;
+
+                if (p.lid && p.phoneNumber) {
+                    registrarMapeoLidPn(p.lid, p.phoneNumber);
+                } else if (p.id && p.phoneNumber) {
+                    registrarMapeoLidPn(p.id, p.phoneNumber);
+                } else if (p.id && p.lid) {
+                    registrarMapeoLidPn(p.lid, p.id);
+                }
+
+                const variantes = [p.id, p.lid, p.phoneNumber]
+                    .filter(Boolean)
+                    .map((v) => jidNormalizedUser(v));
+
+                const esAdmin = p.admin === 'admin' || p.admin === 'superadmin';
+
+                for (const variante of variantes) {
+                    participantMap.set(variante, p.id);
+                    if (esAdmin) {
+                        adminIds.add(variante);
+                    }
                 }
             }
-        }
 
-        const info = {
-            subject: meta?.subject || 'este grupo',
-            desc: meta?.desc?.trim() || 'Sin descripción',
-            participantMap,
-            fetchedAt: now
-        };
-        metadataCache.set(groupId, info);
-        return info;
-    } catch {
-        return cached || {
-            subject: 'este grupo',
-            desc: 'Sin descripción',
-            participantMap: new Map(),
-            fetchedAt: now
-        };
+            const info = {
+                subject: meta?.subject || 'este grupo',
+                desc: meta?.desc?.trim() || 'Sin descripción',
+                participants: meta?.participants || [],
+                participantMap,
+                adminIds,
+                expiresAt: Date.now() + METADATA_TTL_MS
+            };
+            metadataCache.set(groupId, info);
+            return info;
+        } catch {
+            const fallback = cached
+                ? { ...cached, expiresAt: Date.now() + METADATA_ERROR_TTL_MS }
+                : {
+                      subject: 'este grupo',
+                      desc: 'Sin descripción',
+                      participants: [],
+                      participantMap: new Map(),
+                      adminIds: new Set(),
+                      expiresAt: Date.now() + METADATA_ERROR_TTL_MS
+                  };
+            metadataCache.set(groupId, fallback);
+            return fallback;
+        }
+    })();
+
+    inFlightMetadata.set(groupId, promesa);
+    try {
+        return await promesa;
+    } finally {
+        inFlightMetadata.delete(groupId);
     }
 }
 
@@ -145,9 +196,7 @@ function extraerCandidatosJid(participante) {
         ? [participante]
         : [participante.id, participante.phoneNumber, participante.lid];
 
-    return rawList
-        .filter(Boolean)
-        .map((jid) => jidNormalizedUser(jid));
+    return [...new Set(rawList.filter(Boolean).map((jid) => jidNormalizedUser(jid)))];
 }
 
 function esLaPropiaNeeko(participante, sock) {
@@ -167,21 +216,62 @@ function esLaPropiaNeeko(participante, sock) {
     return candidatos.some((jid) => neekoIds.has(jid));
 }
 
-async function fueExpulsado(participante, authorNorm, sock, participantMap) {
+async function expandirIdentidades(sock, jidsList, participantMap) {
+    const set = new Set();
+
+    for (const raw of jidsList) {
+        if (!raw) continue;
+        const norm = jidNormalizedUser(raw);
+        set.add(norm);
+
+        const canonical = participantMap?.get(norm);
+        if (canonical) set.add(jidNormalizedUser(canonical));
+
+        const vars = await obtenerVariantesUsuario(sock, norm);
+        for (const v of vars.jids) {
+            set.add(v);
+            const mapped = participantMap?.get(v);
+            if (mapped) set.add(jidNormalizedUser(mapped));
+        }
+    }
+
+    return set;
+}
+
+async function fueExpulsado(participante, authorNorm, sock, infoGrupo) {
     if (!authorNorm) return false;
     if (esLaPropiaNeeko(authorNorm, sock)) return true;
 
-    const candidatos = extraerCandidatosJid(participante);
-    if (candidatos.includes(authorNorm)) return false;
+    const { participantMap, adminIds } = infoGrupo;
 
-    const authorVariantes = await obtenerVariantesUsuario(sock, authorNorm);
-    for (const v of authorVariantes.jids) {
-        if (candidatos.includes(v)) return false;
+    const candidatos = await expandirIdentidades(
+        sock,
+        extraerCandidatosJid(participante),
+        participantMap
+    );
+    const authorIdentidades = await expandirIdentidades(
+        sock,
+        [authorNorm],
+        participantMap
+    );
+
+    // 1. Si el actor y el usuario que sale comparten cualquier identificador (PN o LID), salió por su cuenta
+    for (const id of authorIdentidades) {
+        if (candidatos.has(id)) {
+            return false;
+        }
     }
 
-    const authorCanonical = participantMap?.get(authorNorm);
-    if (authorCanonical && candidatos.some((jid) => participantMap.get(jid) === authorCanonical)) {
-        return false;
+    // 2. En WhatsApp solo un admin puede expulsar; si el autor no es admin del grupo, fue salida voluntaria
+    if (adminIds && adminIds.size > 0) {
+        const esSuperAdminBot = [...authorIdentidades].some((id) =>
+            SETTINGS.adminJids.includes(id)
+        );
+        const esAdminGrupo = [...authorIdentidades].some((id) => adminIds.has(id));
+
+        if (!esAdminGrupo && !esSuperAdminBot) {
+            return false;
+        }
     }
 
     return true;
@@ -195,6 +285,157 @@ function aplicarPlantilla(plantilla, { mencionesTexto, subject, desc, adminTexto
         .replace(/\{admin\}/gi, adminTexto);
 }
 
+function formatearMencionesLote(jids) {
+    const unicos = [...new Set(jids)];
+    const visibles = unicos.slice(0, MAX_MENTIONS_PER_MSG);
+    const restantes = unicos.length - visibles.length;
+
+    const base = visibles.map((jid) => `@${jid.split('@')[0]}`).join(', ');
+    const texto = restantes > 0 ? `${base} y ${restantes} más` : base;
+
+    return { texto, mentions: visibles };
+}
+
+function cancelarPendientesOpuestos(groupId, actionOpuesta, identidades) {
+    const keyOpuesta = `${groupId}:${actionOpuesta}`;
+    const loteOpuesto = pendingBatches.get(keyOpuesta);
+    if (!loteOpuesto) return false;
+
+    let cancelado = false;
+    for (const [jid, item] of loteOpuesto.items.entries()) {
+        const idsItem = item?.identidades || new Set([jid]);
+        for (const id of identidades) {
+            if (idsItem.has(id)) {
+                loteOpuesto.items.delete(jid);
+                cancelado = true;
+                break;
+            }
+        }
+    }
+
+    if (loteOpuesto.items.size === 0) {
+        clearTimeout(loteOpuesto.timer);
+        pendingBatches.delete(keyOpuesta);
+    }
+
+    return cancelado;
+}
+
+async function procesarLoteGrupo(batchKey) {
+    const lote = pendingBatches.get(batchKey);
+    if (!lote) return;
+
+    clearTimeout(lote.timer);
+    pendingBatches.delete(batchKey);
+
+    const { sock, groupId, action, items, isActiveSocket } = lote;
+    if (!isActiveSocket() || items.size === 0) return;
+
+    const config = getGroupConfig(groupId);
+    if (action === 'add' && !config.welcome) return;
+    if (action === 'remove' && !config.goodbye) return;
+
+    const { subject, desc } = await obtenerInfoGrupo(sock, groupId);
+
+    if (action === 'add') {
+        const jids = [...items.keys()];
+        const { texto: mencionesTexto, mentions } = formatearMencionesLote(jids);
+        const plantilla =
+            config.welcomeText ||
+            (jids.length > 1 ? DEFAULT_WELCOME_TEXT_PLURAL : DEFAULT_WELCOME_TEXT);
+
+        const texto = aplicarPlantilla(plantilla, { mencionesTexto, subject, desc });
+        await sock.sendMessage(groupId, { text: texto, mentions });
+        return;
+    }
+
+    if (action === 'remove') {
+        const registros = [...items.values()];
+        const expulsados = registros.filter((r) => r.tipo === 'kick');
+        const salieron = registros.filter((r) => r.tipo === 'goodbye');
+
+        if (expulsados.length > 0) {
+            const jids = expulsados.map((r) => r.jid);
+            const { texto: mencionesTexto, mentions: userMentions } = formatearMencionesLote(jids);
+
+            const adminsUnicos = [...new Set(expulsados.map((r) => r.adminNorm).filter(Boolean))];
+            const adminPrincipal = adminsUnicos.length === 1 ? adminsUnicos[0] : null;
+            const adminTexto = adminPrincipal ? `@${adminPrincipal.split('@')[0]}` : '';
+
+            const plantilla =
+                config.kickText ||
+                (jids.length > 1 ? DEFAULT_KICK_TEXT_PLURAL : DEFAULT_KICK_TEXT);
+
+            const texto = aplicarPlantilla(plantilla, {
+                mencionesTexto,
+                subject,
+                desc,
+                adminTexto
+            });
+
+            const mentions =
+                adminPrincipal &&
+                !userMentions.includes(adminPrincipal) &&
+                /\{admin\}/i.test(plantilla)
+                    ? [...userMentions, adminPrincipal]
+                    : userMentions;
+
+            await sock.sendMessage(groupId, { text: texto, mentions });
+        }
+
+        if (salieron.length > 0) {
+            const jids = salieron.map((r) => r.jid);
+            const { texto: mencionesTexto, mentions } = formatearMencionesLote(jids);
+            const plantilla =
+                config.goodbyeText ||
+                (jids.length > 1 ? DEFAULT_GOODBYE_TEXT_PLURAL : DEFAULT_GOODBYE_TEXT);
+
+            const texto = aplicarPlantilla(plantilla, { mencionesTexto, subject, desc });
+            await sock.sendMessage(groupId, { text: texto, mentions });
+        }
+    }
+}
+
+function encolarEventoLote({ sock, groupId, action, registros, isActiveSocket }) {
+    const batchKey = `${groupId}:${action}`;
+    const ahora = Date.now();
+    let lote = pendingBatches.get(batchKey);
+
+    if (!lote) {
+        lote = {
+            sock,
+            groupId,
+            action,
+            createdAt: ahora,
+            timer: null,
+            items: new Map(),
+            isActiveSocket
+        };
+        pendingBatches.set(batchKey, lote);
+    } else {
+        lote.sock = sock;
+        lote.isActiveSocket = isActiveSocket;
+    }
+
+    for (const reg of registros) {
+        lote.items.set(reg.jid, reg);
+    }
+
+    if (lote.timer) {
+        clearTimeout(lote.timer);
+    }
+
+    const transcurrido = ahora - lote.createdAt;
+    const restanteMax = Math.max(250, BATCH_MAX_WAIT_MS - transcurrido);
+    const delay = Math.min(BATCH_DEBOUNCE_MS, restanteMax);
+
+    lote.timer = setTimeout(() => {
+        procesarLoteGrupo(batchKey).catch((err) => {
+            console.error('[EventosGrupo] Error enviando lote:', err?.message || err);
+        });
+    }, delay);
+}
+
 export function registrarEventosGrupo(sock, opciones = {}) {
     const { isActiveSocket = () => true } = opciones;
 
@@ -204,6 +445,11 @@ export function registrarEventosGrupo(sock, opciones = {}) {
 
             const { id: groupId, participants, author, action } = evento || {};
             if (!groupId || !Array.isArray(participants) || participants.length === 0) return;
+            if (action === 'promote' || action === 'demote') {
+                metadataCache.delete(groupId);
+                invalidarCacheGrupo(groupId);
+                return;
+            }
             if (action !== 'add' && action !== 'remove') return;
 
             if (!isAllowedChat({ key: { fromMe: false } }, groupId)) return;
@@ -222,7 +468,9 @@ export function registrarEventosGrupo(sock, opciones = {}) {
                 if (esLaPropiaNeeko(p, sock)) {
                     neekoAfectada = true;
                 } else {
-                    const jidPrincipal = extraerCandidatosJid(p)[0];
+                    const candidatos = extraerCandidatosJid(p);
+                    const jidPrincipal =
+                        candidatos.find((j) => j.endsWith('@s.whatsapp.net')) || candidatos[0];
                     if (jidPrincipal) {
                         usuariosNormales.push({ raw: p, jid: jidPrincipal });
                     }
@@ -240,6 +488,7 @@ export function registrarEventosGrupo(sock, opciones = {}) {
             }
 
             if (action === 'add' && neekoAfectada) {
+                metadataCache.delete(groupId);
                 const { subject, desc } = await obtenerInfoGrupo(sock, groupId);
                 const neekoTag = (sock.neekoJid || sock.neekoLid || '').split('@')[0];
                 const textoLlegada = aplicarPlantilla(MENSAJE_LLEGADA_NEEKO, {
@@ -254,50 +503,65 @@ export function registrarEventosGrupo(sock, opciones = {}) {
 
             if (usuariosNormales.length === 0) return;
 
-            if (action === 'add' && config.welcome) {
-                const { subject, desc } = await obtenerInfoGrupo(sock, groupId);
-                const jids = usuariosNormales.map((u) => u.jid);
-                const mencionesTexto = jids.map((jid) => `@${jid.split('@')[0]}`).join(', ');
-
-                const plantilla = config.welcomeText || DEFAULT_WELCOME_TEXT;
-                const texto = aplicarPlantilla(plantilla, { mencionesTexto, subject, desc });
-
-                await sock.sendMessage(groupId, {
-                    text: texto,
-                    mentions: jids
-                });
-            } else if (action === 'remove' && config.goodbye) {
-                const { subject, desc, participantMap } = await obtenerInfoGrupo(sock, groupId);
-                const expulsados = [];
-                const salieron = [];
+            if (action === 'add') {
+                const infoGrupo = await obtenerInfoGrupo(sock, groupId);
+                const registros = [];
 
                 for (const u of usuariosNormales) {
-                    if (await fueExpulsado(u.raw, authorNorm, sock, participantMap)) {
-                        expulsados.push(u.jid);
-                    } else {
-                        salieron.push(u.jid);
-                    }
+                    const identidades = await expandirIdentidades(
+                        sock,
+                        extraerCandidatosJid(u.raw),
+                        infoGrupo.participantMap
+                    );
+                    cancelarPendientesOpuestos(groupId, 'remove', identidades);
+                    registros.push({ jid: u.jid, identidades });
                 }
 
-                const adminTexto = authorNorm ? `@${authorNorm.split('@')[0]}` : '';
+                if (config.welcome && registros.length > 0) {
+                    encolarEventoLote({
+                        sock,
+                        groupId,
+                        action: 'add',
+                        registros,
+                        isActiveSocket
+                    });
+                }
+            } else if (action === 'remove') {
+                const infoGrupo = await obtenerInfoGrupo(sock, groupId);
+                const registros = [];
 
-                if (expulsados.length > 0) {
-                    const mencionesTexto = expulsados.map((jid) => `@${jid.split('@')[0]}`).join(', ');
-                    const plantilla = config.kickText || DEFAULT_KICK_TEXT;
-                    const texto = aplicarPlantilla(plantilla, { mencionesTexto, subject, desc, adminTexto });
-                    const mentions = authorNorm && !expulsados.includes(authorNorm) && /\{admin\}/i.test(plantilla)
-                        ? [...expulsados, authorNorm]
-                        : expulsados;
+                for (const u of usuariosNormales) {
+                    const identidades = await expandirIdentidades(
+                        sock,
+                        extraerCandidatosJid(u.raw),
+                        infoGrupo.participantMap
+                    );
 
-                    await sock.sendMessage(groupId, { text: texto, mentions });
+                    // Si acababa de entrar en los últimos 4.5s y aún no se había enviado bienvenida, no saludar ni despedir
+                    const canceloBienvenidaPendiente = cancelarPendientesOpuestos(
+                        groupId,
+                        'add',
+                        identidades
+                    );
+                    if (canceloBienvenidaPendiente) continue;
+
+                    const expulsado = await fueExpulsado(u.raw, authorNorm, sock, infoGrupo);
+                    registros.push({
+                        jid: u.jid,
+                        identidades,
+                        tipo: expulsado ? 'kick' : 'goodbye',
+                        adminNorm: expulsado ? authorNorm : null
+                    });
                 }
 
-                if (salieron.length > 0) {
-                    const mencionesTexto = salieron.map((jid) => `@${jid.split('@')[0]}`).join(', ');
-                    const plantilla = config.goodbyeText || DEFAULT_GOODBYE_TEXT;
-                    const texto = aplicarPlantilla(plantilla, { mencionesTexto, subject, desc });
-
-                    await sock.sendMessage(groupId, { text: texto, mentions: salieron });
+                if (config.goodbye && registros.length > 0) {
+                    encolarEventoLote({
+                        sock,
+                        groupId,
+                        action: 'remove',
+                        registros,
+                        isActiveSocket
+                    });
                 }
             }
         } catch (err) {

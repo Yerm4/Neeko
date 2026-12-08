@@ -1,7 +1,11 @@
 import { fork } from 'child_process';
 import { downloadMediaMessage } from '@whiskeysockets/baileys';
 import pino from 'pino';
-import { safelyResponse } from '#core/response.js';
+import {
+    safelyResponse,
+    marcarLeidoSeguro,
+    actualizarPresenciaSegura
+} from '#core/response.js';
 import {
     getContextInfo,
     extraerContenidoMensaje,
@@ -117,8 +121,8 @@ export const stickerCmd = {
         }
 
         try {
-            await sock.readMessages([msg.key]);
-            await sock.sendPresenceUpdate('composing', chatId);
+            await marcarLeidoSeguro(sock, msg);
+            await actualizarPresenciaSegura(sock, chatId, 'composing');
 
             const msgParaDescargar = usarCitado
                 ? {
@@ -167,7 +171,7 @@ export const stickerCmd = {
                 createdBy: senderId
             });
 
-            await sock.sendPresenceUpdate('paused', chatId);
+            await actualizarPresenciaSegura(sock, chatId, 'paused');
             await sock.sendMessage(
                 chatId,
                 { sticker: bufferWebp, isAnimated: tieneVideo },
@@ -175,7 +179,7 @@ export const stickerCmd = {
             );
         } catch (error) {
             console.error('Error al procesar sticker:', error);
-            await sock.sendPresenceUpdate('paused', chatId);
+            await actualizarPresenciaSegura(sock, chatId, 'paused');
 
             const msgError = error?.message || '';
             const motivo = msgError.startsWith('STICKER_MUY_PESADO:')
