@@ -10,7 +10,8 @@ const DEFAULT_CONFIG = {
     goodbye: false,
     welcomeText: null,
     goodbyeText: null,
-    kickText: null
+    kickText: null, 
+    rsEnabled: true
 };
 
 const MENSAJE_LLEGADA_NEEKO =
@@ -33,20 +34,21 @@ const DEFAULT_KICK_TEXT =
 const db = getBotDb();
 
 const stmtGetGroup = db.prepare(`
-    SELECT welcome, goodbye, welcome_text, goodbye_text, kick_text
+    SELECT welcome, goodbye, welcome_text, goodbye_text, kick_text, rs_enabled
     FROM group_settings
     WHERE chat_id = :chat_id
 `);
 
 const stmtUpsertGroup = db.prepare(`
-    INSERT INTO group_settings (chat_id, welcome, goodbye, welcome_text, goodbye_text, kick_text)
-    VALUES (:chat_id, :welcome, :goodbye, :welcome_text, :goodbye_text, :kick_text)
+    INSERT INTO group_settings (chat_id, welcome, goodbye, welcome_text, goodbye_text, kick_text, rs_enabled)
+    VALUES (:chat_id, :welcome, :goodbye, :welcome_text, :goodbye_text, :kick_text, :rs_enabled)
     ON CONFLICT(chat_id) DO UPDATE SET
         welcome = excluded.welcome,
         goodbye = excluded.goodbye,
         welcome_text = excluded.welcome_text,
         goodbye_text = excluded.goodbye_text,
-        kick_text = excluded.kick_text
+        kick_text = excluded.kick_text,
+        rs_enabled = excluded.rs_enabled
 `);
 
 const gruposConfigCache = new Map();
@@ -64,7 +66,8 @@ export function getGroupConfig(chatId) {
               goodbye: Boolean(row.goodbye),
               welcomeText: row.welcome_text ?? null,
               goodbyeText: row.goodbye_text ?? null,
-              kickText: row.kick_text ?? null
+              kickText: row.kick_text ?? null,
+              rsEnabled: row.rs_enabled == null ? true : Boolean(row.rs_enabled)
           }
         : { ...DEFAULT_CONFIG };
 
@@ -82,7 +85,8 @@ export function updateGroupConfig(chatId, patch) {
         goodbye: actualizado.goodbye ? 1 : 0,
         welcome_text: actualizado.welcomeText ?? null,
         goodbye_text: actualizado.goodbyeText ?? null,
-        kick_text: actualizado.kickText ?? null
+        kick_text: actualizado.kickText ?? null,
+        rs_enabled: actualizado.rsEnabled ? 1 : 0
     });
 
     gruposConfigCache.set(chatId, actualizado);

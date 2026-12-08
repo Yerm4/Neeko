@@ -4,11 +4,12 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { safelyResponse } from '#core/response.js';
+import { asegurarVideoCompatibleWhatsApp } from '#core/videoNormalize.js';
 
 const execFileAsync = promisify(execFile);
 
-const MAX_DURATION_SEC = 600; // 5 minutos
-const MAX_SIZE_BYTES = 60 * 1024 * 1024; // ~35 MB
+const MAX_DURATION_SEC = 600; // 10 minutos
+const MAX_SIZE_BYTES = 60 * 1024 * 1024; // 60 MB
 const MAX_SIZE_MB = Math.floor(MAX_SIZE_BYTES / (1024 * 1024));
 const TEMP_DIR = path.join(os.tmpdir(), 'neeko-ytdlp');
 
@@ -60,7 +61,7 @@ export const ytmp4Cmd = {
         }
 
         await fs.mkdir(TEMP_DIR, { recursive: true });
-        const idArchivo = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        const idArchivo = `yt_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
         const plantillaSalida = path.join(TEMP_DIR, `${idArchivo}.%(ext)s`);
 
         try {
@@ -91,7 +92,7 @@ export const ytmp4Cmd = {
                 await safelyResponse(
                     sock,
                     msg,
-                    `El video dura *${Math.round(duracion)}s* y el límite es de *${MAX_DURATION_SEC}s* (5 minutos).`,
+                    `El video dura *${Math.round(duracion)}s* y el límite es de *${MAX_DURATION_SEC}s* (10 minutos).`,
                     true
                 );
                 return;
@@ -110,7 +111,7 @@ export const ytmp4Cmd = {
                 return;
             }
 
-            // 2. Descargar limitado a 720p y máximo MAX_SIZE_MB
+            // 2. Descargar priorizando H.264 (avc) + AAC (mp4a) hasta 720p
             await execFileAsync(
                 'yt-dlp',
                 [
@@ -120,7 +121,7 @@ export const ytmp4Cmd = {
                     '--max-filesize',
                     `${MAX_SIZE_MB}M`,
                     '-f',
-                    'bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best[height<=720]/best',
+                    'bestvideo[height<=720][vcodec^=avc]+bestaudio[acodec^=mp4a]/best[height<=720][vcodec^=avc][acodec^=mp4a]/bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best[height<=720]/best',
                     '--merge-output-format',
                     'mp4',
                     '-o',
@@ -144,9 +145,13 @@ export const ytmp4Cmd = {
                 return;
             }
 
-            const rutaFinal = path.join(TEMP_DIR, archivoDescargado);
-            const stat = await fs.stat(rutaFinal);
+            const rutaBruta = path.join(TEMP_DIR, archivoDescargado);
+            const rutaFinal = path.join(TEMP_DIR, `${idArchivo}_wa.mp4`);
 
+            await asegurarVideoCompatibleWhatsApp(rutaBruta, rutaFinal, { timeoutMs: 180_000 });
+            await fs.unlink(rutaBruta).catch(() => {});
+
+            const stat = await fs.stat(rutaFinal);
             if (stat.size > MAX_SIZE_BYTES) {
                 await fs.unlink(rutaFinal).catch(() => {});
                 await sock.sendPresenceUpdate('paused', chatId);
@@ -186,7 +191,7 @@ export const ytmp4Cmd = {
             try {
                 const restos = await fs.readdir(TEMP_DIR);
                 for (const nombre of restos) {
-                    if (nombre.startsWith(`${idArchivo}.`)) {
+                    if (nombre.startsWith(idArchivo)) {
                         await fs.unlink(path.join(TEMP_DIR, nombre)).catch(() => {});
                     }
                 }

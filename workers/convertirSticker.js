@@ -3,49 +3,17 @@ import { writeFile, unlink, readFile } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { randomUUID } from 'crypto';
-import webpmux from 'node-webpmux';
+import { inspeccionarBufferWebp } from '#core/stickerInspector.js';
+import {
+    DEFAULT_PACK_NAME,
+    DEFAULT_AUTHOR_NAME,
+    construirExifWhatsApp,
+    inyectarExifDirecto
+} from '#core/stickerExif.js';
 
-const MAX_WEBP_BYTES = 900 * 1024; // Dispara el respaldo si supera 900 KB antes del EXIF
-const MAX_FINAL_STICKER_BYTES = 980 * 1024; // Tope estricto con EXIF para evitar que WhatsApp lo congele
-const BITRATE_ALTO_KBPS = 2800; // Umbral de entrada para enrutar directo a 10 FPS
-
-// Configura aquí el texto de la ventanita al tocar el sticker
-const DEFAULT_PACK_NAME = process.env.STICKER_PACK_NAME || 'Neeko || Bot';
-const DEFAULT_AUTHOR_NAME = process.env.STICKER_AUTHOR_NAME || 'Made by neeko uwu';
-
-function construirExifWhatsApp(packName, authorName) {
-    const jsonPayload = JSON.stringify({
-        'sticker-pack-id': `neeko-${randomUUID().slice(0, 8)}`,
-        'sticker-pack-name': String(packName || DEFAULT_PACK_NAME).slice(0, 100),
-        'sticker-pack-publisher': String(authorName || DEFAULT_AUTHOR_NAME).slice(0, 100),
-        emojis: ['🦎']
-    });
-
-    const jsonBuffer = Buffer.from(jsonPayload, 'utf8');
-
-    const exifAttr = Buffer.from([
-        0x49, 0x49, 0x2a, 0x00,
-        0x08, 0x00, 0x00, 0x00,
-        0x01, 0x00,
-        0x86, 0x92,
-        0x07, 0x00,
-        jsonBuffer.length & 0xff,
-        (jsonBuffer.length >> 8) & 0xff,
-        (jsonBuffer.length >> 16) & 0xff,
-        (jsonBuffer.length >> 24) & 0xff,
-        0x1a, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00
-    ]);
-
-    return Buffer.concat([exifAttr, jsonBuffer]);
-}
-
-async function inyectarExifConWebpmux(webpBuffer, exifData) {
-    const img = new webpmux.Image();
-    await img.load(webpBuffer);
-    img.exif = exifData;
-    return img.save(null);
-}
+const MAX_WEBP_BYTES = 900 * 1024;
+const MAX_FINAL_STICKER_BYTES = 980 * 1024;
+const BITRATE_ALTO_KBPS = 2800;
 
 function obtenerDuracionVideo(inputPath, fallbackSeg = 5) {
     return new Promise((resolve) => {
@@ -131,7 +99,6 @@ function ejecutarFfmpegWebp(inputPath, outputPath, esVideo, { maxDuration, fps, 
                   '-c:v', 'libwebp',
                   '-quality', '80',
                   '-compression_level', '4',
-                  '-loop', '0',
                   '-preset', 'picture',
                   '-an',
                   outputPath
@@ -186,12 +153,6 @@ async function convertirConFfmpeg(bufferEntrada, esVideo = false, metadata = {})
             const bitrateKbps = (bufferEntrada.length * 8) / (duracionParaBitrate * 1000);
 
             perfil = calcularPerfilCalidad(duracionEfectiva, bitrateKbps);
-
-            if (perfil.preFiltrado) {
-                console.warn(
-                    `[StickerWorker] Bitrate alto (${Math.round(bitrateKbps)} kbps), iniciando directo a ${perfil.fps}fps`
-                );
-            }
         }
 
         await ejecutarFfmpegWebp(inputPath, outputPath, esVideo, {
@@ -201,9 +162,7 @@ async function convertirConFfmpeg(bufferEntrada, esVideo = false, metadata = {})
 
         let outBuffer = await readFile(outputPath);
 
-        // Respaldo único adaptativo si supera los 900 KB
         if (esVideo && outBuffer.length > MAX_WEBP_BYTES) {
-            const pesoInicialKB = (outBuffer.length / 1024).toFixed(1);
             const perfilRespaldo = duracionEfectiva <= 7.5
                 ? { fps: 10, quality: 14, compressionLevel: 5 }
                 : { fps: 9, quality: 9, compressionLevel: 6 };
@@ -214,21 +173,18 @@ async function convertirConFfmpeg(bufferEntrada, esVideo = false, metadata = {})
             });
 
             outBuffer = await readFile(outputPath);
-            const pesoFinalKB = (outBuffer.length / 1024).toFixed(1);
-            console.warn(
-                `[StickerWorker] Respaldo Plan 2 (${duracionEfectiva.toFixed(2)}s -> ${perfilRespaldo.fps}fps): ${pesoInicialKB} KB -> ${pesoFinalKB} KB`
-            );
         }
 
         await limpiar();
 
+        const diagnosticoPre = inspeccionarBufferWebp(outBuffer, 'Post-FFmpeg');
         const exifData = construirExifWhatsApp(
             metadata.packName ?? DEFAULT_PACK_NAME,
             metadata.authorName ?? DEFAULT_AUTHOR_NAME
         );
-        const webpConExif = await inyectarExifConWebpmux(outBuffer, exifData);
+        const webpConExif = inyectarExifDirecto(outBuffer, exifData);
+        const diagnosticoPost = inspeccionarBufferWebp(webpConExif, 'Post-EXIF');
 
-        // Seguro anti-congelamiento: rechaza limpio si aún con respaldo supera el límite de WhatsApp
         if (esVideo && webpConExif.length > MAX_FINAL_STICKER_BYTES) {
             const pesoExcedidoKB = (webpConExif.length / 1024).toFixed(1);
             throw new Error(
@@ -236,7 +192,7 @@ async function convertirConFfmpeg(bufferEntrada, esVideo = false, metadata = {})
             );
         }
 
-        return webpConExif;
+        return { webpConExif, diagnosticoPre, diagnosticoPost };
     } catch (err) {
         await limpiar();
         throw err;
@@ -270,7 +226,7 @@ process.on('message', (payload) => {
                 throw new Error('Buffer de entrada vacío en el worker de stickers');
             }
 
-            const bufferWebp = await convertirConFfmpeg(
+            const { webpConExif, diagnosticoPre, diagnosticoPost } = await convertirConFfmpeg(
                 bufferEntrada,
                 Boolean(payload.esVideo),
                 {
@@ -283,7 +239,9 @@ process.on('message', (payload) => {
 
             enviarYSalir({
                 ok: true,
-                bufferBase64: bufferWebp.toString('base64')
+                bufferBase64: webpConExif.toString('base64'),
+                diagnosticoPre,
+                diagnosticoPost
             });
         } catch (error) {
             console.error('Error en worker de sticker:', error);

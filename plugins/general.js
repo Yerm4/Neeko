@@ -1,81 +1,5 @@
-﻿import fs from 'node:fs';
-import path from 'node:path';
-import { safelyResponse } from '#core/response.js';
-
-const CANAL_CODE = '0029VbECk1EFSAt7sWsPrc1f';
-const CANAL_URL = `https://whatsapp.com/channel/${CANAL_CODE}`;
-const GITHUB_URL = 'https://github.com/Yerm4/Neeko';
-const THUMB_PATH = path.resolve('assets', 'media', 'img', 'neeko.jpg');
-
-// Opcional: si subes la imagen a GitHub u otro hosting HTTPS y pones aquí su URL directa,
-// podrás activar renderLargerThumbnail: true sin límite de 32KB.
-const THUMBNAIL_URL = '';
-
-let cachedThumb;
-let cachedNewsletter = null;
-
-function obtenerMiniatura() {
-    if (cachedThumb !== undefined) return cachedThumb || undefined;
-
-    try {
-        const buffer = fs.readFileSync(THUMB_PATH);
-        if (buffer.length > 32 * 1024) {
-            console.warn(
-                `[General] ${THUMB_PATH} pesa ${Math.round(buffer.length / 1024)}KB; WhatsApp suele rechazar thumbnails locales >32KB.`
-            );
-        }
-        cachedThumb = buffer;
-        return buffer;
-    } catch {
-        console.warn(`[General] No se encontró la miniatura en: ${THUMB_PATH}`);
-        cachedThumb = null;
-        return undefined;
-    }
-}
-
-async function obtenerInfoCanal(sock) {
-    if (cachedNewsletter) return cachedNewsletter;
-
-    try {
-        const meta = await sock.newsletterMetadata('invite', CANAL_CODE);
-        if (meta?.id) {
-            cachedNewsletter = {
-                newsletterJid: meta.id,
-                newsletterName: meta.name || 'Neeko Bot • Canal Oficial',
-                serverMessageId: 1
-            };
-            return cachedNewsletter;
-        }
-    } catch {
-        // Si falla la consulta, se envía solo con externalAdReply
-    }
-
-    return null;
-}
-
-async function construirPreviewCanal(sock) {
-    const thumbnail = obtenerMiniatura();
-    const newsletterInfo = await obtenerInfoCanal(sock);
-    const usarUrlRemota = Boolean(THUMBNAIL_URL);
-
-    return {
-        contextInfo: {
-            ...(newsletterInfo ? { forwardedNewsletterMessageInfo: newsletterInfo } : {}),
-            externalAdReply: {
-                title: newsletterInfo?.newsletterName || 'Neeko Bot • Canal Oficial',
-                body: 'Novedades, actualizaciones y avisos',
-                mediaType: 1,
-                renderLargerThumbnail: usarUrlRemota,
-                ...(usarUrlRemota
-                    ? { thumbnailUrl: THUMBNAIL_URL }
-                    : thumbnail
-                      ? { thumbnail }
-                      : {}),
-                sourceUrl: CANAL_URL
-            }
-        }
-    };
-}
+﻿import { channelPreviewResponse } from '#core/response.js';
+import { SETTINGS } from '#config/settings.js';
 
 export const infoCmd = {
     name: 'info',
@@ -86,13 +10,15 @@ export const infoCmd = {
 
     async execute(ctx) {
         const { sock, msg } = ctx;
+        const { canal, github, kofi } = SETTINGS.links;
+
         const texto =
-`*Canal de WhatsApp:* ${CANAL_URL}
-*GitHub:* ${GITHUB_URL}
+`*Canal de WhatsApp:* ${canal}
+*GitHub:* ${github}
+*Ko-fi:* ${kofi}
 ¿Encontraste un bug o te gustaría una nueva función? Escríbeme, me ayudas un montón: +584121569143`;
 
-        const preview = await construirPreviewCanal(sock);
-        await safelyResponse(sock, msg, texto, true, preview);
+        await channelPreviewResponse(sock, msg, texto, true);
     }
 };
 
@@ -105,14 +31,19 @@ export const helpCmd = {
 
     async execute(ctx) {
         const { sock, msg } = ctx;
+        const { canal } = SETTINGS.links;
+
         const texto =
 `*General*
 - *!help* — Muestra este menú de ayuda
 - *!info* — Información del bot y creador
-- *!s* — Crea un sticker
+- *!rs* — Envia un sticker random
+- *!s* — Crea un sticker (imagen o video)
 - *!sa* — Crea un sticker con audio (enviar video)
 - *!say* — Repite un mensaje
 - *!ai / !neeko* — Habla con Neeko
+- *!bcv / !tasa* — Consulta la tasa oficial del BCV (dólar y euro)
+- *!pfp / !foto* — Extrae la foto de perfil tuya o de alguien mencionado/citado
 
 *Descargas*
 - *!tt / !tik* — Descarga videos de TikTok
@@ -134,12 +65,14 @@ export const helpCmd = {
 
 *Solo Admins*
 - *!del* — Borra un mensaje
+- *!mute @usuario [tiempo]* — Silencia a alguien para Neeko (10m por defecto, máx. 30m)
+- *!unmute @usuario* — Quita el silencio a un usuario
+- *!mutelist* — Lista los usuarios silenciados en el grupo
 - *!ban* — Expulsa a un usuario del grupo
 - *!add* — Añade un usuario al grupo
 
-*Canal de WhatsApp:* ${CANAL_URL}`;
+*Canal de WhatsApp:* ${canal}`;
 
-        const preview = await construirPreviewCanal(sock);
-        await safelyResponse(sock, msg, texto, true, preview);
+        await channelPreviewResponse(sock, msg, texto, true);
     }
 };

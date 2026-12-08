@@ -5,7 +5,7 @@
   "main": "index.js",
   "scripts": {
     "start": "node --env-file=.env index.js",
-    "postinstall": "node scripts/patch-baileys.mjs",
+    "postinstall": "node baileys-patch/patch-baileys.mjs",
     "limpiar": "node -e \"import('node:sqlite').then(({DatabaseSync})=>{const db=new DatabaseSync('sesion_whatsapp.db');db.exec(\\\"DELETE FROM auth_keys WHERE category IN ('session','sender-key','sender-key-memory'); VACUUM;\\\");db.close();console.log('Sesiones Signal limpiadas sin perder el pareo.');});\""
   },
   "dependencies": {
@@ -26,3 +26,4 @@
     "#plugins/*": "./plugins/*"
   }
 }
+

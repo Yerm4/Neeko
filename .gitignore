@@ -3,6 +3,7 @@ sesion_whatsapp/
 temp/
 *.backup.js
 .env
+*.env
 ig_cookies.txt
 cosasporhacer.txt
 *.db
@@ -10,3 +11,5 @@ cosasporhacer.txt
 *.db-shm
 *.sqlite
 *.sqlite3
+copy/
+data/

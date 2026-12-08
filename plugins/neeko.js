@@ -1,8 +1,9 @@
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import { safelyResponse } from '#core/response.js';
+import { SETTINGS } from "#config/settings.js"
 
 const ai = new GoogleGenAI({
-    apiKey: process.env.GEMINI_API_KEY
+    apiKey: SETTINGS.gemini.apiKey
 });
 
 // Perfiles ordenados por costo/cuota: primero Flash-Lite, luego 3.6/3.8 con thinking reducido, y -latest al final
@@ -26,20 +27,20 @@ const PERFILES_MODELOS_GEMINI = [
         timeoutMs: 15_000
     },
     {
+        model: 'gemini-3.7-flash',
+        maxOutputTokens: 340,
+        thinkingLevel: ThinkingLevel?.MINIMAL ?? 'MINIMAL',
+        timeoutMs: 15_000
+    },
+    {
         model: 'gemini-3.8-flash',
         maxOutputTokens: 380,
         thinkingLevel: ThinkingLevel?.LOW ?? 'LOW',
         timeoutMs: 15_000
     },
     {
-        model: 'gemini-flash-lite-latest',
-        maxOutputTokens: 300,
-        thinkingLevel: ThinkingLevel?.MINIMAL ?? 'MINIMAL',
-        timeoutMs: 15_000
-    },
-    {
-        model: 'gemini-flash-latest',
-        maxOutputTokens: 360,
+        model: 'gemini-4-hydrogen', // Único Gemini 4 gratuito en la API
+        maxOutputTokens: 400,
         thinkingLevel: ThinkingLevel?.LOW ?? 'LOW',
         timeoutMs: 15_000
     }
@@ -207,6 +208,8 @@ function obtenerMensajeErrorGemini(error) {
     return '*tropieza con su propia cola* ¡Ups! Algo raro pasó con la magia de Neeko, intenta de nuevo.';
 }
 
+const esperar = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 async function generarRespuestaConFallback(contents) {
     let ultimoError = null;
 
@@ -251,14 +254,24 @@ async function generarRespuestaConFallback(contents) {
             }
 
             const siguientePerfil = PERFILES_MODELOS_GEMINI[i + 1];
+            const codigoError = error?.status || error?.code;
+
             console.warn(
-                `[Neeko AI] ${perfil.model} falló (${error?.status || error?.message || 'error'}). Saltando a ${siguientePerfil.model}...`
+                `[Neeko AI] ${perfil.model} falló (${codigoError || error?.message || 'error'}). Saltando a ${siguientePerfil.model}...`
             );
+
+            // Si es saturación (503) o límite de cuota (429), damos un respiro antes de probar el siguiente modelo
+            if (codigoError === 503 || codigoError === 429) {
+                // Espera progresiva: 500ms, 1000ms, 1500ms... (máximo 2 segundos)
+                const pausaMs = Math.min(500 * (i + 1), 2000);
+                await esperar(pausaMs);
+            }
         }
     }
 
     throw ultimoError;
 }
+
 
 function normalizarTexto(texto) {
     return texto
@@ -303,14 +316,14 @@ function obtenerMemoriaUsuario(botState, memoryKey, now) {
 export const neekoCmd = {
     name: 'neeko',
     triggers: ['!ai', '!neeko'],
-    cooldown: 15 * 1000,
+    cooldown: 8 * 1000,
     onlyAdmin: false,
     onlyGroup: true,
 
     async execute(ctx) {
         const { sock, msg, chatId, rawText, timeNow, botState } = ctx;
 
-        if (!process.env.GEMINI_API_KEY) {
+        if (!SETTINGS.gemini.apiKey) {
             console.error('Falta GEMINI_API_KEY en el archivo .env');
             await safelyResponse(
                 sock,

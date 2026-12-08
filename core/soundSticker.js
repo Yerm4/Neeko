@@ -8,7 +8,12 @@ import pino from 'pino';
 const REGISTRATION_TTL_MS = 10 * 60 * 1000;
 const MAX_REGISTRATIONS = 200;
 
+const INCOMING_TTL_MS = 30 * 60 * 1000;
+const MAX_INCOMING_CACHE = 300;
+
 const registry = new Map();
+const incomingByMsgId = new Map();
+const incomingBySha256 = new Map();
 const patchedProtos = new WeakSet();
 
 function varint(value) {
@@ -36,6 +41,61 @@ function pruneRegistry(now = Date.now()) {
     while (registry.size > MAX_REGISTRATIONS) {
         registry.delete(registry.keys().next().value);
     }
+}
+
+function pruneIncomingCache(now = Date.now()) {
+    for (const [key, entry] of incomingByMsgId) {
+        if (entry.expires <= now) incomingByMsgId.delete(key);
+    }
+    while (incomingByMsgId.size > MAX_INCOMING_CACHE) {
+        incomingByMsgId.delete(incomingByMsgId.keys().next().value);
+    }
+
+    for (const [key, entry] of incomingBySha256) {
+        if (entry.expires <= now) incomingBySha256.delete(key);
+    }
+    while (incomingBySha256.size > MAX_INCOMING_CACHE) {
+        incomingBySha256.delete(incomingBySha256.keys().next().value);
+    }
+}
+
+export function registrarSoundStickerEntrante(msgId, stickerMsg) {
+    const audioMessage = stickerMsg?.audioMessage;
+    if (!audioMessage) return;
+
+    pruneIncomingCache();
+    const expires = Date.now() + INCOMING_TTL_MS;
+    const shaHex = stickerMsg?.fileSha256?.length
+        ? Buffer.from(stickerMsg.fileSha256).toString('hex')
+        : null;
+
+    if (msgId) {
+        incomingByMsgId.set(msgId, { audioMessage, expires });
+    }
+    if (shaHex) {
+        incomingBySha256.set(shaHex, { audioMessage, expires });
+    }
+}
+
+export function obtenerAudioDeSoundStickerEntrante(stanzaId, stickerMsg) {
+    const now = Date.now();
+
+    if (stickerMsg?.audioMessage) {
+        return stickerMsg.audioMessage;
+    }
+
+    if (stanzaId) {
+        const byId = incomingByMsgId.get(stanzaId);
+        if (byId && byId.expires > now) return byId.audioMessage;
+    }
+
+    if (stickerMsg?.fileSha256?.length) {
+        const shaHex = Buffer.from(stickerMsg.fileSha256).toString('hex');
+        const bySha = incomingBySha256.get(shaHex);
+        if (bySha && bySha.expires > now) return bySha.audioMessage;
+    }
+
+    return null;
 }
 
 function lookupAudio(message) {
@@ -118,8 +178,11 @@ export async function sendSoundSticker(
         throw new Error('No se pudo subir el sticker o su pista de audio.');
     }
 
-    if (!audioMedia.audioMessage.seconds && Number.isFinite(durationSec) && durationSec > 0) {
-        audioMedia.audioMessage.seconds = Math.max(1, Math.round(durationSec));
+    if (Number.isFinite(durationSec) && durationSec > 0) {
+        const segundosNormalizados = Math.max(1, Math.round(durationSec));
+        if (!audioMedia.audioMessage.seconds || audioMedia.audioMessage.seconds <= 0) {
+            audioMedia.audioMessage.seconds = segundosNormalizados;
+        }
     }
 
     const full = generateWAMessageFromContent(
@@ -132,6 +195,11 @@ export async function sendSoundSticker(
     registry.set(Buffer.from(stickerMedia.stickerMessage.fileSha256).toString('hex'), {
         audio: audioMedia.audioMessage,
         expires: Date.now() + REGISTRATION_TTL_MS
+    });
+
+    registrarSoundStickerEntrante(full.key.id, {
+        ...stickerMedia.stickerMessage,
+        audioMessage: audioMedia.audioMessage
     });
 
     await sock.relayMessage(jid, full.message, { messageId: full.key.id });

@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { safelyResponse } from '#core/response.js';
+import { asegurarVideoCompatibleWhatsApp } from '#core/videoNormalize.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -74,7 +75,7 @@ export const tiktokCmd = {
         }
 
         await fs.mkdir(TEMP_DIR, { recursive: true });
-        const idArchivo = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        const idArchivo = `tt_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
         const plantillaSalida = path.join(TEMP_DIR, `${idArchivo}.%(ext)s`);
         let urlObjetivo = urlInicial;
 
@@ -110,7 +111,7 @@ export const tiktokCmd = {
                     '--print',
                     '%(duration)s\t%(title)s',
                     '-f',
-                    'bestvideo[ext=mp4][height<=720]+bestaudio[ext=m4a]/best[ext=mp4]/best',
+                    'bestvideo[height<=720][vcodec^=avc]+bestaudio[acodec^=mp4a]/best[height<=720][vcodec^=avc][acodec^=mp4a]/bestvideo[ext=mp4][height<=720]+bestaudio[ext=m4a]/best[ext=mp4]/best',
                     '--merge-output-format',
                     'mp4',
                     '-o',
@@ -134,9 +135,13 @@ export const tiktokCmd = {
                 return;
             }
 
-            const rutaFinal = path.join(TEMP_DIR, archivoDescargado);
-            const stat = await fs.stat(rutaFinal);
+            const rutaBruta = path.join(TEMP_DIR, archivoDescargado);
+            const rutaFinal = path.join(TEMP_DIR, `${idArchivo}_wa.mp4`);
 
+            await asegurarVideoCompatibleWhatsApp(rutaBruta, rutaFinal);
+            await fs.unlink(rutaBruta).catch(() => {});
+
+            const stat = await fs.stat(rutaFinal);
             if (stat.size > MAX_SIZE_BYTES) {
                 await fs.unlink(rutaFinal).catch(() => {});
                 await sock.sendPresenceUpdate('paused', chatId);
@@ -191,7 +196,7 @@ export const tiktokCmd = {
             try {
                 const restos = await fs.readdir(TEMP_DIR);
                 for (const nombre of restos) {
-                    if (nombre.startsWith(`${idArchivo}.`)) {
+                    if (nombre.startsWith(idArchivo)) {
                         await fs.unlink(path.join(TEMP_DIR, nombre)).catch(() => {});
                     }
                 }

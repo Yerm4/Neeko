@@ -5,8 +5,10 @@ import path from 'path';
 import { downloadMediaMessage } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import { safelyResponse } from '#core/response.js';
-import { getContextInfo } from '#core/helpers.js';
+import { getContextInfo, extraerContenidoMensaje } from '#core/helpers.js';
 import { sendSoundSticker } from '#core/soundSticker.js';
+import { guardarSticker } from '#core/database.js';
+import { obtenerStickerCitado, robarSticker } from '#core/steal.js';
 
 const MAX_AUDIO_BYTES = 950 * 1024;
 const TARGET_MAX_DURATION_SEC = 10;
@@ -59,13 +61,12 @@ function convertirStickerWorker(bufferMedia, metadata = {}) {
             esVideo: true,
             maxDuration: metadata.maxDuration || TARGET_MAX_DURATION_SEC,
             durationHint: metadata.durationHint,
-            packName: metadata.packName || 'Made by neeko uwu',
-            authorName: metadata.authorName || 'User: Desconocido'
+            packName: metadata.packName || 'Neeko || Bot',
+            authorName: metadata.authorName || 'Made by neeko uwu'
         });
     });
 }
 
-// Lee los chunks ANMF del WebP para calcular su duración real y sincronizar el audio
 function obtenerDuracionWebpSegundos(webpBuffer, fallbackSeg = TARGET_MAX_DURATION_SEC) {
     if (!Buffer.isBuffer(webpBuffer) || webpBuffer.length < 12) return fallbackSeg;
     if (webpBuffer.toString('ascii', 0, 4) !== 'RIFF' || webpBuffer.toString('ascii', 8, 12) !== 'WEBP') {
@@ -96,76 +97,144 @@ function obtenerDuracionWebpSegundos(webpBuffer, fallbackSeg = TARGET_MAX_DURATI
     return Math.min(10, Math.max(1, Number((totalMs / 1000).toFixed(2))));
 }
 
-function extraerAudioOpus(videoBuffer, duracionSeg) {
-    return new Promise(async (resolve, reject) => {
-        const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'neeko-sa-'));
-        const inputPath = path.join(tempDir, 'input.mp4');
-        const outputPath = path.join(tempDir, 'audio.ogg');
+function obtenerDuracionAudioOgg(oggPath) {
+    return new Promise((resolve) => {
+        const proc = spawn(
+            'ffprobe',
+            [
+                '-v', 'error',
+                '-select_streams', 'a:0',
+                '-show_entries', 'stream=codec_name:format=duration',
+                '-of', 'default=noprint_wrappers=1',
+                oggPath
+            ],
+            { stdio: ['ignore', 'pipe', 'ignore'] }
+        );
 
-        try {
-            await fs.writeFile(inputPath, videoBuffer);
+        let stdout = '';
+        const timer = setTimeout(() => {
+            proc.kill('SIGKILL');
+            resolve(null);
+        }, 8000);
 
-            await new Promise((res, rej) => {
-                const args = [
-                    '-y',
-                    '-i', inputPath,
-                    '-t', String(duracionSeg),
-                    '-vn',
-                    '-map', '0:a:0',
-                    '-c:a', 'libopus',
-                    '-ac', '1',
-                    '-ar', '48000',
-                    '-b:a', '48k',
-                    '-vbr', 'on',
-                    '-application', 'audio',
-                    outputPath
-                ];
+        proc.stdout.on('data', (chunk) => {
+            stdout += chunk.toString();
+        });
 
-                const proc = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
-                let stderr = '';
-                const timer = setTimeout(() => proc.kill('SIGKILL'), 35000);
+        proc.on('error', () => {
+            clearTimeout(timer);
+            resolve(null);
+        });
 
-                proc.stderr.on('data', (chunk) => {
-                    stderr = (stderr + chunk.toString()).slice(-3000);
-                });
+        proc.on('close', (code) => {
+            clearTimeout(timer);
+            if (code !== 0) return resolve(null);
 
-                proc.on('error', (err) => {
-                    clearTimeout(timer);
-                    rej(err);
-                });
+            const lines = stdout.trim().split('\n');
+            let codec = '';
+            let duration = 0;
 
-                proc.on('close', (code) => {
-                    clearTimeout(timer);
-                    if (code === 0) return res();
-                    if (stderr.includes('matches no streams') || stderr.includes('does not contain any stream')) {
-                        return rej(new Error('SIN_AUDIO'));
-                    }
-                    rej(new Error(stderr.trim().split('\n').slice(-2).join(' ') || 'Error ejecutando ffmpeg'));
-                });
+            for (const line of lines) {
+                const [k, v] = line.split('=');
+                if (k === 'codec_name') codec = (v || '').trim();
+                if (k === 'duration') duration = Number.parseFloat((v || '').trim());
+            }
+
+            if (codec !== 'opus' || !Number.isFinite(duration) || duration < 0.3) {
+                return resolve(null);
+            }
+
+            resolve(Math.min(TARGET_MAX_DURATION_SEC, Number(duration.toFixed(2))));
+        });
+    });
+}
+
+async function extraerAudioOpus(videoBuffer, duracionSeg) {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'neeko-sa-'));
+    const inputPath = path.join(tempDir, 'input.mp4');
+    const outputPath = path.join(tempDir, 'audio.ogg');
+
+    try {
+        await fs.writeFile(inputPath, videoBuffer);
+
+        const filtroAudio = [
+            'aresample=48000:async=1:first_pts=0',
+            `apad=whole_dur=${duracionSeg}`,
+            'asetpts=PTS-STARTPTS'
+        ].join(',');
+
+        await new Promise((res, rej) => {
+            const args = [
+                '-y',
+                '-fflags', '+genpts+igndts',
+                '-i', inputPath,
+                '-t', String(duracionSeg),
+                '-vn',
+                '-map', '0:a:0',
+                '-af', filtroAudio,
+                '-c:a', 'libopus',
+                '-ac', '1',
+                '-ar', '48000',
+                '-b:a', '48k',
+                '-vbr', 'off',
+                '-frame_duration', '20',
+                '-application', 'audio',
+                outputPath
+            ];
+
+            const proc = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
+            let stderr = '';
+            const timer = setTimeout(() => proc.kill('SIGKILL'), 35000);
+
+            proc.stderr.on('data', (chunk) => {
+                stderr = (stderr + chunk.toString()).slice(-3000);
             });
 
-            const audioBuffer = await fs.readFile(outputPath);
-            const esOggValido =
-                audioBuffer.length > 450 &&
-                audioBuffer.subarray(0, 4).toString('ascii') === 'OggS';
+            proc.on('error', (err) => {
+                clearTimeout(timer);
+                rej(err);
+            });
 
-            if (!esOggValido) {
-                resolve(null);
-            } else if (audioBuffer.length > MAX_AUDIO_BYTES) {
-                reject(new Error('AUDIO_MUY_PESADO'));
-            } else {
-                resolve(audioBuffer);
-            }
-        } catch (err) {
-            if (err.message === 'SIN_AUDIO') {
-                resolve(null);
-            } else {
-                reject(err);
-            }
-        } finally {
-            await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+            proc.on('close', (code) => {
+                clearTimeout(timer);
+                if (code === 0) return res();
+                if (stderr.includes('matches no streams') || stderr.includes('does not contain any stream')) {
+                    return rej(new Error('SIN_AUDIO'));
+                }
+                rej(new Error(stderr.trim().split('\n').slice(-2).join(' ') || 'Error ejecutando ffmpeg'));
+            });
+        });
+
+        const audioBuffer = await fs.readFile(outputPath);
+        const tieneCabeceraOgg =
+            audioBuffer.length > 64 &&
+            audioBuffer.subarray(0, 4).toString('ascii') === 'OggS';
+
+        if (!tieneCabeceraOgg) {
+            return null;
         }
-    });
+
+        if (audioBuffer.length > MAX_AUDIO_BYTES) {
+            throw new Error('AUDIO_MUY_PESADO');
+        }
+
+        const duracionReal = await obtenerDuracionAudioOgg(outputPath);
+        if (!duracionReal) {
+            return null;
+        }
+
+        return {
+            buffer: audioBuffer,
+            durationSec: duracionReal
+        };
+    } catch (err) {
+        if (err.message === 'SIN_AUDIO') {
+            return null;
+        }
+        throw err;
+    } finally {
+        await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+    }
 }
 
 export const saCmd = {
@@ -178,19 +247,30 @@ export const saCmd = {
     async execute(ctx) {
         const { sock, msg, chatId } = ctx;
 
-        const mensajePropio = msg.message || {};
+        const mensajePropio = extraerContenidoMensaje(msg.message || {});
         const tieneVideoPropio = Boolean(mensajePropio.videoMessage);
+
+        // Si responde a un sticker (con o sin audio), delegar el robo unificado a core/steal.js
+        if (!tieneVideoPropio) {
+            const stickerCitadoInfo = obtenerStickerCitado(msg);
+            if (stickerCitadoInfo) {
+                await robarSticker(ctx, stickerCitadoInfo);
+                return;
+            }
+        }
 
         const ctxInfo = getContextInfo(msg);
         const mensajeCitado = ctxInfo?.quotedMessage;
         const usarCitado = !tieneVideoPropio && Boolean(mensajeCitado);
-        const mensajeObjetivo = usarCitado ? mensajeCitado : mensajePropio;
+        const mensajeObjetivo = usarCitado
+            ? extraerContenidoMensaje(mensajeCitado)
+            : mensajePropio;
 
         if (!mensajeObjetivo.videoMessage) {
             await safelyResponse(
                 sock,
                 msg,
-                'Envía un video con *!sa* o responde a un video con *!sa*.',
+                'Envía un video con *!sa*, o responde a un video o sticker con *!sa*.',
                 true
             );
             return;
@@ -231,30 +311,46 @@ export const saCmd = {
             const durationHint = Number(mensajeObjetivo.videoMessage?.seconds) || undefined;
 
             const bufferWebp = await convertirStickerWorker(bufferVideo, {
-                packName: 'Made by neeko uwu',
+                packName: 'Neeko || Bot',
                 authorName,
                 maxDuration: TARGET_MAX_DURATION_SEC,
                 durationHint
             });
 
             const duracionSeg = obtenerDuracionWebpSegundos(bufferWebp, TARGET_MAX_DURATION_SEC);
-            const bufferAudio = await extraerAudioOpus(bufferVideo, duracionSeg);
+            const audioResultado = await extraerAudioOpus(bufferVideo, duracionSeg);
+
+            const senderId = msg.key?.participant || msg.key?.remoteJid || 'Yer';
+            guardarSticker(bufferWebp, {
+                isAnimated: true,
+                createdBy: senderId,
+                audioBuffer: audioResultado?.buffer || null,
+                audioDuration: audioResultado?.durationSec || null
+            });
 
             await sock.sendPresenceUpdate('paused', chatId);
 
-            if (!bufferAudio) {
-                await sock.sendMessage(chatId, { sticker: bufferWebp }, { quoted: msg });
+            if (!audioResultado) {
+                await sock.sendMessage(
+                    chatId,
+                    { sticker: bufferWebp, isAnimated: true },
+                    { quoted: msg }
+                );
                 return;
             }
 
             try {
-                await sendSoundSticker(sock, chatId, bufferWebp, bufferAudio, {
+                await sendSoundSticker(sock, chatId, bufferWebp, audioResultado.buffer, {
                     quoted: msg,
-                    durationSec: duracionSeg
+                    durationSec: audioResultado.durationSec
                 });
             } catch (nativeErr) {
                 console.error('Falló el envío nativo de sticker con audio:', nativeErr);
-                await sock.sendMessage(chatId, { sticker: bufferWebp }, { quoted: msg });
+                await sock.sendMessage(
+                    chatId,
+                    { sticker: bufferWebp, isAnimated: true },
+                    { quoted: msg }
+                );
                 await safelyResponse(
                     sock,
                     msg,

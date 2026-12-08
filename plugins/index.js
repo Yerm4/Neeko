@@ -1,23 +1,8 @@
 ﻿import { isSpam } from '#core/cooldown.js';
 import { isAdmin } from '#core/permisos.js';
 import { safelyResponse } from '#core/response.js';
+import { isUserMuted } from '#core/mute.js';
 
-import { deleteCmd } from './delete.js';
-import { sayCmd } from './say.js';
-import { gelbooruCmd } from './gelbooru.js';
-import { stickerCmd } from './sticker.js';
-import { cacheCmd } from './cache.js';
-import { infoCmd, helpCmd } from './general.js';
-import { banCmd } from "./ban.js";
-import { addCmd } from "./add.js";
-import { tiktokCmd } from "./tiktok.js";
-import { ytmp4Cmd } from "./ytmp4.js";
-import { ytmp3Cmd } from "./ytmp3.js";
-import { igCmd } from "./ig.js";
-import { saCmd } from "./sa.js";
-import { twitterCmd } from "./twitter.js";
-import { fbCmd } from "./fb.js";
-import { neekoCmd } from "./neeko.js";
 import {
     welcomeCmd,
     goodbyeCmd,
@@ -29,6 +14,28 @@ import {
     testKickCmd,
     testLlegadaCmd
 } from './group.js';
+import { deleteCmd } from './delete.js';
+import { sayCmd } from './say.js';
+import { gelbooruCmd } from './gelbooru.js';
+import { cacheCmd } from './cache.js';
+import { infoCmd, helpCmd } from './general.js';
+import { banCmd } from './ban.js';
+import { addCmd } from './add.js';
+import { muteCmd, unmuteCmd, mutelistCmd } from './mute.js';
+import { tiktokCmd } from './tiktok.js';
+import { ytmp4Cmd } from './ytmp4.js';
+import { ytmp3Cmd } from './ytmp3.js';
+import { igCmd } from './ig.js';
+import { saCmd } from './sa.js';
+import { twitterCmd } from './twitter.js';
+import { fbCmd } from './fb.js';
+import { neekoCmd } from './neeko.js';
+import { randomStickerCmd } from './rs.js';
+import { stickerCmd } from './s.js';
+import { bcvCmd } from './bcv.js';
+import { pfpCmd } from './pfp.js';
+import { toImgCmd } from './toimg.js'
+import { toVidCmd } from './tovid.js'
 
 import { randomCmd } from './random.js';
 
@@ -42,13 +49,16 @@ const listCmds = [
     helpCmd,
     banCmd,
     addCmd,
+    muteCmd,
+    unmuteCmd,
+    mutelistCmd,
     tiktokCmd,
     ytmp4Cmd,
     ytmp3Cmd,
     igCmd,
     twitterCmd,
     saCmd,
-    fbCmd, 
+    fbCmd,
     neekoCmd,
     welcomeCmd,
     goodbyeCmd,
@@ -58,7 +68,12 @@ const listCmds = [
     testWelcomeCmd,
     testGoodbyeCmd,
     testKickCmd,
-    testLlegadaCmd
+    testLlegadaCmd,
+    randomStickerCmd,
+    bcvCmd,
+    pfpCmd,
+    toImgCmd,
+    toVidCmd
 ];
 
 const cmdMap = new Map();
@@ -70,22 +85,29 @@ for (const cmd of listCmds) {
 }
 
 export async function processCmd(ctx) {
-    const { sock, msg, chatId, text, timeNow, botState, quotedMsgId} = ctx;
+    const { sock, msg, chatId, text, timeNow, botState, quotedMsgId } = ctx;
     const senderId = msg.key?.participant || msg.participant;
+    const senderAlt = msg.key?.participantAlt;
+
+    // Ignorar en completo silencio a usuarios silenciados en este grupo
+    if (chatId.endsWith('@g.us') && !msg.key?.fromMe && isUserMuted(chatId, senderId, senderAlt)) {
+        return;
+    }
+
     const cmdText = text.trim().split(/\s+/)[0];
     let cmd = cmdMap.get(cmdText);
-    
-    if (!cmd && chatId.endsWith('@g.us') && quotedMsgId) {
-        const userMemory = botState.aiMemory?.get(`${chatId}:${senderId}`)
-        if (userMemory && userMemory.lastBotMsgId === quotedMsgId && timeNow - userMemory.updatedAt <= 15 * 60 * 1000) {
-            cmd = neekoCmd
-        }
 
+    if (!cmd && chatId.endsWith('@g.us') && quotedMsgId) {
+        const userMemory = botState.aiMemory?.get(`${chatId}:${senderId}`);
+        if (userMemory && userMemory.lastBotMsgId === quotedMsgId && timeNow - userMemory.updatedAt <= 15 * 60 * 1000) {
+            cmd = neekoCmd;
+        }
     }
+
     if (!cmd && !text.startsWith('!') && await randomCmd(ctx)) {
         return;
-    }    
-    
+    }
+
     if (!cmd) {
         return;
     }
@@ -107,11 +129,3 @@ export async function processCmd(ctx) {
 
     await cmd.execute(ctx);
 }
-
-/*import { manejarAudio } from "./audio.js";
-import { manejarImagen } from "./image.js";
-
-export async function processCommand(ctx) {
-    if (await manejarAudio(ctx)) return;
-    if (await manejarImagen(ctx)) return;
-}*/

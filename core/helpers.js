@@ -1,3 +1,7 @@
+import { jidNormalizedUser } from '@whiskeysockets/baileys';
+
+const INVISIBLE_CHARS_REGEX = /[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g;
+
 export function extraerContenidoMensaje(message) {
     let actual = message;
     for (let i = 0; i < 4 && actual; i++) {
@@ -61,9 +65,91 @@ export function extractQuotedText(msg) {
     return '';
 }
 
+/**
+ * Normaliza un número de teléfono (con espacios, guiones, +, 04xx... o @numero)
+ * o un JID completo (@s.whatsapp.net / @lid) a un JID válido de WhatsApp.
+ */
 export function normalizarDestino(raw) {
-    if (!raw) return null;
-    if (raw.includes('@')) return raw.trim();
-    const digitos = raw.replace(/\D/g, '');
-    return digitos ? `${digitos}@s.whatsapp.net` : null;
+    if (!raw || typeof raw !== 'string') return null;
+
+    const limpio = raw.replace(INVISIBLE_CHARS_REGEX, '').trim();
+    if (!limpio) return null;
+
+    // JID completo (el '@' está después del identificador, no al inicio como en @58412...)
+    if (limpio.includes('@') && !limpio.startsWith('@')) {
+        const jid = jidNormalizedUser(limpio.replace(/\s+/g, ''));
+        return jid.endsWith('@s.whatsapp.net') || jid.endsWith('@lid') ? jid : null;
+    }
+
+    let digitos = limpio.replace(/\D/g, '');
+    if (!digitos) return null;
+
+    // Prefijo internacional 00 (ej. 00584121234567 -> 584121234567)
+    if (digitos.startsWith('00') && digitos.length > 9) {
+        digitos = digitos.slice(2);
+    }
+
+    // Formato local venezolano (ej. 04121234567 -> 584121234567)
+    if (digitos.length === 11 && digitos.startsWith('0')) {
+        digitos = `58${digitos.slice(1)}`;
+    }
+
+    if (digitos.length < 7 || digitos.length > 15) {
+        return null;
+    }
+
+    return `${digitos}@s.whatsapp.net`;
+}
+
+/**
+ * Extrae uno o varios JIDs desde texto libre, soportando números con espacios/guiones
+ * y múltiples números separados por comas, saltos de línea o espacios si ya están completos.
+ */
+export function extraerDestinosTexto(rawArgs, ignoredMentionUsers = new Set()) {
+    if (!rawArgs || typeof rawArgs !== 'string') return [];
+
+    const limpio = rawArgs.replace(INVISIBLE_CHARS_REGEX, '').trim();
+    if (!limpio) return [];
+
+    const segmentos = limpio
+        .split(/[,;\n]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+    const resultados = [];
+
+    for (const segmento of segmentos) {
+        const tokens = segmento
+            .split(/\s+/)
+            .filter((token) => {
+                if (!token.startsWith('@')) return true;
+                const userPart = token.slice(1).replace(/\D/g, '');
+                return userPart && !ignoredMentionUsers.has(userPart);
+            });
+
+        if (!tokens.length) continue;
+
+        // Si cada token separado por espacio ya es un número/JID completo (10-15 dígitos), tratarlos por separado
+        if (tokens.length > 1) {
+            const todosCompletos = tokens.every((t) => {
+                if (t.includes('@') && !t.startsWith('@')) return Boolean(normalizarDestino(t));
+                const d = t.replace(/\D/g, '');
+                return d.length >= 10 && d.length <= 15;
+            });
+
+            if (todosCompletos) {
+                for (const token of tokens) {
+                    const jid = normalizarDestino(token);
+                    if (jid) resultados.push(jid);
+                }
+                continue;
+            }
+        }
+
+        // Caso contrario, unir los fragmentos como un solo teléfono escrito con espacios/guiones
+        const jidUnico = normalizarDestino(tokens.join(''));
+        if (jidUnico) resultados.push(jidUnico);
+    }
+
+    return [...new Set(resultados)];
 }

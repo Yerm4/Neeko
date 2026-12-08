@@ -11,16 +11,16 @@ function patchFile(relPath, marker, transformFn) {
     }
     const original = readFileSync(fullPath, 'utf8');
     if (original.includes(marker)) {
-        console.log(`[patch-baileys] Ya aplicado en ${relPath}`);
+        console.log(`[patch-baileys] Ya aplicado (${marker}) en ${relPath}`);
         return;
     }
     const updated = transformFn(original);
-    if (updated === original) {
+    if (!updated || updated === original) {
         console.warn(`[patch-baileys] Patrón no coincidió en ${relPath} (revisar versión)`);
         return;
     }
     writeFileSync(fullPath, updated, 'utf8');
-    console.log(`[patch-baileys] Parche aplicado correctamente en ${relPath}`);
+    console.log(`[patch-baileys] Parche aplicado correctamente: ${marker} -> ${relPath}`);
 }
 
 // 1. PR #2763 + digao-lanches-bot#2: Fallback LID <-> PN en decryptMessageNode
@@ -79,12 +79,10 @@ patchFile('Utils/messages-media.js', 'NEEKO_PIPELINE_STREAM_V1', (src) => {
 // 3. Issue #2954 / PR #2926 / Issue #2810: Drenar lotes offline > 100 y corregir offline="0"
 patchFile('Socket/socket.js', 'NEEKO_OFFLINE_BATCH_V1', (src) => {
     let updated = src;
-    // Corregir offline="0" tratado como verdadero (Issue #2810)
     updated = updated.replace(
         /!!node\.attrs\.offline\b/g,
         `/* NEEKO_OFFLINE_BATCH_V1 */ (node.attrs.offline !== undefined && node.attrs.offline !== '0')`
     );
-    // Re-solicitar offline_batch hasta que llegue <ib><offline> (Issue #2954)
     updated = updated.replace(
         /sendNode\(\{\s*tag:\s*['"]ib['"]\s*,\s*attrs:\s*\{\}\s*,\s*content:\s*\[\{\s*tag:\s*['"]offline_batch['"]\s*,\s*attrs:\s*\{\s*count:\s*['"]100['"]\s*\}\s*\}\]\s*\}\)/g,
         `(() => {
@@ -110,4 +108,117 @@ patchFile('Socket/messages-recv.js', 'NEEKO_STATUS_ACK_V1', (src) => {
         /ws\.on\(\s*['"]CB:notification['"]\s*,/g,
         `// NEEKO_STATUS_ACK_V1\n    ws.on('CB:status', (node) => sendMessageAck(node));\n    ws.on('CB:notification',`
     );
+});
+
+// 5. Issue #2340 / PR #2372 (adaptado a 6.7.24): Mutex por dirección Signal + Grace period de 60s en PreKeys
+patchFile('Signal/libsignal.js', 'NEEKO_SESSION_STABILITY_V2', (src) => {
+    // Si ya tiene V1 aplicado en node_modules, actualizar solo la rama cleanup y el marcador a V2
+    if (src.includes('NEEKO_SESSION_STABILITY_V1')) {
+        return src
+            .replace('NEEKO_SESSION_STABILITY_V1', 'NEEKO_SESSION_STABILITY_V2')
+            .replace(
+                'const cleanup = next.finally(() => {',
+                'const cleanup = next.then(() => {}, () => {}).finally(() => {'
+            );
+    }
+
+    let out = src;
+
+    const repoHeaderRe = /function makeLibSignalRepository\(auth\)\s*\{\s*const storage = signalStorage\(auth\);/;
+    if (!repoHeaderRe.test(out)) return src;
+    out = out.replace(
+        repoHeaderRe,
+        `function makeLibSignalRepository(auth) {
+    // NEEKO_SESSION_STABILITY_V2
+    const storage = signalStorage(auth);
+    const neekoSessionLocks = new Map();
+    const neekoWithSessionLock = (addr, task) => {
+        const lockKey = addr.toString();
+        const prev = neekoSessionLocks.get(lockKey) || Promise.resolve();
+        const next = prev.catch(() => {}).then(task);
+        const cleanup = next.then(() => {}, () => {}).finally(() => {
+            if (neekoSessionLocks.get(lockKey) === cleanup) {
+                neekoSessionLocks.delete(lockKey);
+            }
+        });
+        neekoSessionLocks.set(lockKey, cleanup);
+        return next;
+    };`
+    );
+
+    const decryptRe = /async decryptMessage\(\{\s*jid,\s*type,\s*ciphertext\s*\}\)\s*\{\s*const addr = jidToSignalProtocolAddress\(jid\);\s*(const session = new libsignal\.SessionCipher\(storage, addr\);[\s\S]*?return result;)\s*\},/;
+    if (!decryptRe.test(out)) return src;
+    out = out.replace(
+        decryptRe,
+        `async decryptMessage({ jid, type, ciphertext }) {
+            const addr = jidToSignalProtocolAddress(jid);
+            return neekoWithSessionLock(addr, async () => {
+                $1
+            });
+        },`
+    );
+
+    const encryptRe = /async encryptMessage\(\{\s*jid,\s*data\s*\}\)\s*\{\s*const addr = jidToSignalProtocolAddress\(jid\);\s*(const cipher = new libsignal\.SessionCipher\(storage, addr\);[\s\S]*?return \{ type, ciphertext: Buffer\.from\(body, 'binary'\) \};)\s*\},/;
+    if (!encryptRe.test(out)) return src;
+    out = out.replace(
+        encryptRe,
+        `async encryptMessage({ jid, data }) {
+            const addr = jidToSignalProtocolAddress(jid);
+            return neekoWithSessionLock(addr, async () => {
+                $1
+            });
+        },`
+    );
+
+    const injectRe = /async injectE2ESession\(\{\s*jid,\s*session\s*\}\)\s*\{([\s\S]*?await cipher\.initOutgoing\(session\);)\s*\},/;
+    if (!injectRe.test(out)) return src;
+    out = out.replace(
+        injectRe,
+        `async injectE2ESession({ jid, session }) {
+            const addr = jidToSignalProtocolAddress(jid);
+            return neekoWithSessionLock(addr, async () => {$1
+            });
+        },`
+    );
+
+    const removePreKeyRe = /removePreKey\s*:\s*(?:async\s*)?\(\s*id\s*\)\s*=>\s*keys\.set\(\s*\{\s*['"]pre-key['"]\s*:\s*\{\s*\[id\]\s*:\s*null\s*\}\s*\}\s*\)/;
+    if (!removePreKeyRe.test(out)) return src;
+    out = out.replace(
+        removePreKeyRe,
+        `removePreKey: (id) => {
+            if (!globalThis.__neekoPendingPreKeyDeletes) {
+                globalThis.__neekoPendingPreKeyDeletes = new Set();
+            }
+            const keyId = String(id);
+            if (globalThis.__neekoPendingPreKeyDeletes.has(keyId)) {
+                return Promise.resolve();
+            }
+            globalThis.__neekoPendingPreKeyDeletes.add(keyId);
+            const timer = setTimeout(() => {
+                globalThis.__neekoPendingPreKeyDeletes.delete(keyId);
+                Promise.resolve(keys.set({ 'pre-key': { [id]: null } })).catch(() => {});
+            }, 60_000);
+            if (typeof timer.unref === 'function') timer.unref();
+            return Promise.resolve();
+        }`
+    );
+
+    return out;
+});
+
+// 6. Decodificar campo 26 (AudioMessage) dentro de StickerMessage para robar sound stickers externos
+patchFile('../WAProto/index.js', 'NEEKO_SOUND_STICKER_DECODE_V1', (src) => {
+    const stickerDecodeRe = /(StickerMessage\.decode\s*=\s*function\s+decode\([\s\S]*?\b(\w+)\s*=\s*new\s+(?:[\w$.]+\.)?StickerMessage\(\)[\s\S]*?)(default:\s*(\w+)\.skipType\((\w+)\s*&\s*7\);)/;
+    const match = src.match(stickerDecodeRe);
+    if (!match) return src;
+
+    const [, beforeDefault, msgVar, defaultClause, readerVar] = match;
+    const replacement =
+        `${beforeDefault}case 26:\n` +
+        `                        // NEEKO_SOUND_STICKER_DECODE_V1\n` +
+        `                        ${msgVar}.audioMessage = $root.proto.Message.AudioMessage.decode(${readerVar}, ${readerVar}.uint32());\n` +
+        `                        break;\n` +
+        `                    ${defaultClause}`;
+
+    return src.replace(stickerDecodeRe, () => replacement);
 });

@@ -10,3 +10,5 @@ Puedo cambiar de forma para ayudarte en tus chats, descargar cositas divertidas 
 ---
 
 **Bot en desarrollo**.
+
+[![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/N1E2269683)

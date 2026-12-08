@@ -5,9 +5,7 @@
     makeCacheableSignalKeyStore
 } from '@whiskeysockets/baileys';
 import { Boom } from '@hapi/boom';
-import pino from 'pino';
 import qrcode from 'qrcode-terminal';
-import { inspect } from 'node:util';
 import { SETTINGS } from '#config/settings.js';
 import { getContextInfo, extraerContenidoMensaje } from '#core/helpers.js';
 import { isAllowedChat } from '#core/permisos.js';
@@ -15,7 +13,18 @@ import { resolveWaVersion, notifyVersionRejected } from '#core/waVersion.js';
 import { useSQLiteAuthState, closeAuthDb } from '#core/sqliteAuthState.js';
 import { processCmd } from '#plugins/index.js';
 import { registrarEventosGrupo } from '#core/groupEvents.js';
-import { closeBotDb } from '#core/database.js';
+import { getBotDb, closeBotDb } from '#core/database.js';
+import { registrarSoundStickerEntrante } from '#core/soundSticker.js';
+import {
+    iniciarDiagnostico,
+    createWaLogger,
+    diag,
+    diagConexion,
+    diagUpsert,
+    diagMensajeSinCuerpo,
+    rawWarn,
+    rawError
+} from '#core/debug.js';
 
 try {
     process.loadEnvFile?.();
@@ -23,10 +32,8 @@ try {
     // Ignorar si no existe .env o ya fue cargado por --env-file
 }
 
-// ==========================================
-// INTERRUPTORES DE DIAGNÓSTICO Y PROTOCOLO
-// ==========================================
-const DEBUG_DIAGNOSTICO = false;
+iniciarDiagnostico();
+
 const USAR_VERSION_CUSTOM = true;
 
 let globalSock = null;
@@ -36,18 +43,108 @@ let isConnecting = false;
 let isSocketOpen = false;
 let reconnectTimer = null;
 let watchdogTimer = null;
+let dedupCleanupTimer = null;
 let lastActivityAt = Date.now();
 let reconnectAttempts = 0;
 let forceVersionRefresh = false;
 
 let connectedAtSec = 0;
-const MAX_AGE_SECONDS = 120;
+const MAX_AGE_SECONDS = 35;
 const STARTUP_GRACE_SEC = 2;
+const CLOCK_SKEW_TOLERANCE_SEC = 2;
 const BASE_RECONNECT_DELAY_MS = 5000;
 const MAX_RECONNECT_DELAY_MS = 60000;
 
+// ==========================================
+// DEDUPLICACIÓN ATÓMICA (RAM L1 + SQLITE L2)
+// ==========================================
 const processedMsgIds = new Set();
-const MAX_PROCESSED_IDS = 1000;
+const inFlightMsgIds = new Set();
+const MAX_PROCESSED_IDS_RAM = 2500;
+const PROCESSED_MSG_TTL_SEC = 7 * 24 * 3600; // Retener IDs 7 días en SQLite
+
+let stmtInsertProcessedMsg = null;
+let stmtCleanupProcessedMsg = null;
+
+function initMessageDedupStore() {
+    if (stmtInsertProcessedMsg) return;
+    const db = getBotDb();
+    db.exec(`
+        CREATE TABLE IF NOT EXISTS processed_messages (
+            msg_id TEXT PRIMARY KEY,
+            chat_id TEXT NOT NULL,
+            processed_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_processed_messages_at
+            ON processed_messages(processed_at);
+    `);
+
+    stmtInsertProcessedMsg = db.prepare(`
+        INSERT OR IGNORE INTO processed_messages (msg_id, chat_id, processed_at)
+        VALUES (?, ?, ?)
+    `);
+    stmtCleanupProcessedMsg = db.prepare(`
+        DELETE FROM processed_messages WHERE processed_at < ?
+    `);
+
+    cleanupOldProcessedMessages();
+
+    const recentRows = db.prepare(`
+        SELECT msg_id FROM processed_messages
+        ORDER BY processed_at DESC
+        LIMIT ?
+    `).all(MAX_PROCESSED_IDS_RAM);
+
+    for (let i = recentRows.length - 1; i >= 0; i--) {
+        rememberIdInRam(recentRows[i].msg_id);
+    }
+
+    if (!dedupCleanupTimer) {
+        dedupCleanupTimer = setInterval(cleanupOldProcessedMessages, 6 * 60 * 60 * 1000);
+        dedupCleanupTimer.unref?.();
+    }
+}
+
+function cleanupOldProcessedMessages() {
+    try {
+        if (!stmtCleanupProcessedMsg) return;
+        const cutoff = Math.floor(Date.now() / 1000) - PROCESSED_MSG_TTL_SEC;
+        stmtCleanupProcessedMsg.run(cutoff);
+    } catch (err) {
+        rawError('Error limpiando historial de mensajes procesados:', err);
+    }
+}
+
+function rememberIdInRam(msgId) {
+    processedMsgIds.add(msgId);
+    if (processedMsgIds.size > MAX_PROCESSED_IDS_RAM) {
+        const oldestId = processedMsgIds.values().next().value;
+        processedMsgIds.delete(oldestId);
+    }
+}
+
+function claimMessageForProcessing(msgId, chatId) {
+    if (!msgId) return false;
+    if (inFlightMsgIds.has(msgId) || processedMsgIds.has(msgId)) {
+        return false;
+    }
+
+    try {
+        initMessageDedupStore();
+        const nowSec = Math.floor(Date.now() / 1000);
+        const res = stmtInsertProcessedMsg.run(msgId, chatId || 'unknown', nowSec);
+        if (res.changes === 0) {
+            rememberIdInRam(msgId);
+            return false;
+        }
+    } catch (err) {
+        rawError('Error verificando deduplicación SQLite:', err);
+    }
+
+    inFlightMsgIds.add(msgId);
+    rememberIdInRam(msgId);
+    return true;
+}
 
 // Caché acotada de mensajes enviados para responder a retry receipts (PR #2763 / digao#2)
 const sentMessageStore = new Map();
@@ -100,29 +197,7 @@ const botState = {
     lastMessageByChat: new Map()
 };
 
-const RUIDO_SIGNAL = [
-    'Failed to decrypt message with any known session',
-    'Bad MAC',
-    'MessageCounterError: Key used already or never filled',
-    'No matching sessions found for message',
-    'No session found to decrypt message',
-    'No session record',
-    'Session error:'
-];
-
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-const markMessageProcessed = (msgId) => {
-    if (!msgId) return false;
-    if (processedMsgIds.has(msgId)) return true;
-
-    processedMsgIds.add(msgId);
-    if (processedMsgIds.size > MAX_PROCESSED_IDS) {
-        const oldestId = processedMsgIds.values().next().value;
-        processedMsgIds.delete(oldestId);
-    }
-    return false;
-};
 
 const toUnixSeconds = (ts) => {
     if (!ts) return 0;
@@ -142,27 +217,6 @@ const toUnixSeconds = (ts) => {
     return 0;
 };
 
-const toErrorText = (args) =>
-    args
-        .map((item) => (item instanceof Error ? `${item.message} ${item.stack || ''}` : String(item)))
-        .join(' ');
-
-const isSignalSessionDump = (args) => {
-    for (const arg of args) {
-        if (typeof arg === 'string') {
-            if (arg.includes('Closing session:') || arg.includes('SessionEntry')) return true;
-        } else if (arg?.constructor?.name === 'SessionEntry') {
-            return true;
-        }
-    }
-    return false;
-};
-
-const isSignalNoiseError = (args) => {
-    const text = toErrorText(args);
-    return RUIDO_SIGNAL.some((patron) => text.includes(patron));
-};
-
 const getDisconnectReasonName = (code) => {
     if (!code) return 'DESCONOCIDO';
     const entry = Object.entries(DisconnectReason).find(([, val]) => val === code);
@@ -174,34 +228,6 @@ const getReconnectDelayMs = () => {
     return Math.min(delay, MAX_RECONNECT_DELAY_MS);
 };
 
-const logOriginal = console.log.bind(console);
-const infoOriginal = console.info.bind(console);
-const warnOriginal = console.warn.bind(console);
-const errorOriginal = console.error.bind(console);
-
-console.log = (...args) => {
-    if (isSignalSessionDump(args)) return;
-    if (!DEBUG_DIAGNOSTICO && isSignalNoiseError(args)) return;
-    logOriginal(...args);
-};
-
-console.info = (...args) => {
-    if (isSignalSessionDump(args)) return;
-    infoOriginal(...args);
-};
-
-console.warn = (...args) => {
-    if (isSignalSessionDump(args)) return;
-    if (!DEBUG_DIAGNOSTICO && isSignalNoiseError(args)) return;
-    warnOriginal(...args);
-};
-
-console.error = (...args) => {
-    if (isSignalSessionDump(args)) return;
-    if (!DEBUG_DIAGNOSTICO && isSignalNoiseError(args)) return;
-    errorOriginal(...args);
-};
-
 function startZombieWatchdog(sock) {
     if (watchdogTimer) clearInterval(watchdogTimer);
     lastActivityAt = Date.now();
@@ -209,9 +235,8 @@ function startZombieWatchdog(sock) {
     watchdogTimer = setInterval(() => {
         if (isShuttingDown || globalSock !== sock || !isSocketOpen) return;
         const silentMs = Date.now() - lastActivityAt;
-        // Issue #2302: Si no hay actividad WS en 2.5 minutos, forzar cierre limpio del socket zombi
         if (silentMs > 150_000) {
-            warnOriginal(`[Watchdog] Sin actividad por ${Math.round(silentMs / 1000)}s. Reiniciando socket...`);
+            rawWarn(`[Watchdog] Sin actividad por ${Math.round(silentMs / 1000)}s. Reiniciando socket...`);
             try {
                 sock.end(new Error('Zombie connection detected'));
             } catch {
@@ -219,6 +244,7 @@ function startZombieWatchdog(sock) {
             }
         }
     }, 30_000);
+    watchdogTimer.unref?.();
 }
 
 async function startNeeko() {
@@ -227,6 +253,8 @@ async function startNeeko() {
     isSocketOpen = false;
 
     try {
+        initMessageDedupStore();
+
         let versionInfo = { version: null, source: 'baileys-default', isLatest: true };
 
         if (USAR_VERSION_CUSTOM) {
@@ -242,7 +270,7 @@ async function startNeeko() {
             `Usando versión WA: ${version ? version.join('.') : 'default'} (${source}) | ¿Es la última?: ${isLatest}`
         );
 
-        const logger = pino({ level: DEBUG_DIAGNOSTICO ? 'warn' : 'silent' });
+        const logger = createWaLogger();
         const { state, saveCreds } = await useSQLiteAuthState(
             `${SETTINGS.carpetaSesion}.db`,
             SETTINGS.carpetaSesion
@@ -268,7 +296,6 @@ async function startNeeko() {
             getMessage: async (key) => getCachedMessage(key)
         });
 
-        // Envolver sendMessage para guardar en caché los mensajes salientes
         const origSendMessage = sock.sendMessage.bind(sock);
         sock.sendMessage = async (jid, content, options) => {
             const sent = await origSendMessage(jid, content, options);
@@ -280,12 +307,11 @@ async function startNeeko() {
 
         globalSock = sock;
         sock.ev.on('creds.update', saveCreds);
-        
+
         registrarEventosGrupo(sock, {
             isActiveSocket: () => globalSock === sock && !isShuttingDown
         });
 
-        // Registrar actividad en el WebSocket subyacente para el watchdog
         sock.ws?.on?.('frame', () => {
             lastActivityAt = Date.now();
         });
@@ -322,7 +348,7 @@ async function startNeeko() {
 
                 if (disconnectReason === 405) {
                     forceVersionRefresh = notifyVersionRejected(version);
-                    errorOriginal(
+                    rawError(
                         `WhatsApp rechazó la versión (${version ? version.join('.') : 'default'}) con 405. Se buscará una revisión actualizada.`
                     );
                 }
@@ -330,7 +356,7 @@ async function startNeeko() {
                 const delayMs = shouldReconnect ? getReconnectDelayMs() : 0;
                 reconnectAttempts += 1;
 
-                errorOriginal(
+                rawError(
                     `Conexión cerrada | Código: ${disconnectReason ?? 'N/A'} (${reasonName}) | Motivo: ${errorMessage} | ¿Reconectando?: ${shouldReconnect}${shouldReconnect ? ` en ${delayMs / 1000}s` : ''}`
                 );
 
@@ -352,12 +378,8 @@ async function startNeeko() {
                 console.log(`¡${SETTINGS.botName} conectado exitosamente a WhatsApp!`);
                 sock.neekoJid = jidNormalizedUser(sock.user?.id);
                 sock.neekoLid = jidNormalizedUser(sock.user?.lid);
+                diagConexion(sock);
 
-                if (DEBUG_DIAGNOSTICO) {
-                    console.log(`[DIAG] JID: ${sock.neekoJid} | LID: ${sock.neekoLid}`);
-                }
-
-                // Esperar 5s tras abrir para no competir con offline_preview / USync (Issue #2340)
                 if (!hasNotifiedStartup && sock.user?.id) {
                     hasNotifiedStartup = true;
                     setTimeout(async () => {
@@ -380,26 +402,21 @@ async function startNeeko() {
         sock.ev.on('messages.upsert', async ({ messages, type }) => {
             if (globalSock !== sock) return;
             lastActivityAt = Date.now();
-
-            if (DEBUG_DIAGNOSTICO) {
-                console.log(`[DIAG] messages.upsert | type=${type} | total=${messages?.length ?? 0}`);
-            }
+            diagUpsert(type, messages);
 
             if (type !== 'notify' || !Array.isArray(messages)) return;
 
             for (const msg of messages) {
+                const msgId = msg?.key?.id;
                 try {
-                    if (!msg) continue;
+                    if (!msg || !msgId) continue;
+                    if (msg.messageStubType) continue;
 
                     const chatId = msg.key?.remoteJid;
                     if (!chatId || chatId === 'status@broadcast') continue;
 
                     if (!msg.message) {
-                        if (DEBUG_DIAGNOSTICO) {
-                            console.log(
-                                `[DIAG] Mensaje sin cuerpo en ${chatId} | stubType=${msg.messageStubType ?? 'N/A'} | params=${JSON.stringify(msg.messageStubParameters || [])}`
-                            );
-                        }
+                        diagMensajeSinCuerpo(chatId, msg);
                         continue;
                     }
 
@@ -407,18 +424,36 @@ async function startNeeko() {
                     const nowSec = Math.floor(Date.now() / 1000);
 
                     if (!msgTimestamp || nowSec - msgTimestamp > MAX_AGE_SECONDS) {
-                        if (DEBUG_DIAGNOSTICO) {
-                            console.log(`[DIAG] Descartado por antigüedad (${nowSec - msgTimestamp}s) en ${chatId}`);
-                        }
+                        diag(`Descartado por antigüedad (${nowSec - msgTimestamp}s) en ${chatId}`);
                         continue;
                     }
+
                     if (connectedAtSec && nowSec - connectedAtSec < STARTUP_GRACE_SEC) {
                         continue;
                     }
-                    if (connectedAtSec && msgTimestamp < connectedAtSec - 5) {
+
+                    if (connectedAtSec && msgTimestamp < connectedAtSec - CLOCK_SKEW_TOLERANCE_SEC) {
+                        diag(`Descartado pre-reconexión (${connectedAtSec - msgTimestamp}s antes) en ${chatId}`);
                         continue;
                     }
-                    if (msg.key?.fromMe && nowSec - msgTimestamp > 20) {
+
+                    if (msg.key?.fromMe && nowSec - msgTimestamp > 15) {
+                        continue;
+                    }
+
+                    const unwrapped =
+                        msg.message.ephemeralMessage?.message ||
+                        msg.message.viewOnceMessage?.message ||
+                        msg.message.viewOnceMessageV2?.message ||
+                        msg.message.viewOnceMessageV2Extension?.message ||
+                        msg.message;
+
+                    if (
+                        unwrapped.protocolMessage ||
+                        unwrapped.reactionMessage ||
+                        unwrapped.pollUpdateMessage ||
+                        unwrapped.keepInChatMessage
+                    ) {
                         continue;
                     }
 
@@ -427,7 +462,15 @@ async function startNeeko() {
                         continue;
                     }
 
-                    const contenido = extraerContenidoMensaje(msg.message);
+                    const contenido = extraerContenidoMensaje(unwrapped);
+                    const stickerEntrante =
+                    contenido.lottieStickerMessage?.message?.stickerMessage ||
+                    contenido.stickerMessage;
+                    
+                    if (stickerEntrante?.audioMessage) {
+                        registrarSoundStickerEntrante(msgId, stickerEntrante);
+                    }
+
                     const rawText = (
                         contenido.conversation ||
                         contenido.extendedTextMessage?.text ||
@@ -440,7 +483,13 @@ async function startNeeko() {
                     const quotedMsgId = contextInfo?.stanzaId;
 
                     if (!text) continue;
-                    if (markMessageProcessed(msg.key?.id)) continue;
+
+                    // Ignorar mensajes self-sync de tu teléfono principal que no sean comandos
+                    if (msg.key?.fromMe && !/^[!/.]/.test(rawText)) {
+                        continue;
+                    }
+
+                    if (!claimMessageForProcessing(msgId, chatId)) continue;
 
                     const timeNow = Date.now();
                     console.log(`Mensaje en ${chatId}: ${rawText}`);
@@ -456,14 +505,16 @@ async function startNeeko() {
                         quotedMsgId
                     });
                 } catch (error) {
-                    errorOriginal('Error procesando mensaje entrante:', error);
+                    rawError('Error procesando mensaje entrante:', error);
+                } finally {
+                    if (msgId) inFlightMsgIds.delete(msgId);
                 }
             }
         });
     } catch (error) {
         isConnecting = false;
         isSocketOpen = false;
-        errorOriginal('Error al iniciar socket de Neeko:', error);
+        rawError('Error al iniciar socket de Neeko:', error);
 
         if (!isShuttingDown && !reconnectTimer) {
             const delayMs = getReconnectDelayMs();
@@ -481,12 +532,14 @@ async function startNeeko() {
 async function shutdownNeeko() {
     if (isShuttingDown) {
         closeAuthDb();
+        closeBotDb();
         process.exit(0);
     }
 
     isShuttingDown = true;
     const forceExit = setTimeout(() => {
         closeAuthDb();
+        closeBotDb();
         process.exit(0);
     }, 2000);
 
@@ -497,6 +550,10 @@ async function shutdownNeeko() {
     if (watchdogTimer) {
         clearInterval(watchdogTimer);
         watchdogTimer = null;
+    }
+    if (dedupCleanupTimer) {
+        clearInterval(dedupCleanupTimer);
+        dedupCleanupTimer = null;
     }
 
     console.log(`\nApagando a ${SETTINGS.botName}...`);
@@ -527,19 +584,17 @@ async function shutdownNeeko() {
     closeBotDb();
     clearTimeout(forceExit);
     process.exit(0);
-    clearTimeout(forceExit);
-    process.exit(0);
 }
 
 process.on('SIGINT', shutdownNeeko);
 process.on('SIGTERM', shutdownNeeko);
 
 process.on('uncaughtException', (err) => {
-    errorOriginal('Excepción no capturada:', err);
+    rawError('Excepción no capturada:', err);
 });
 
 process.on('unhandledRejection', (reason) => {
-    errorOriginal('Promesa rechazada sin manejar:', reason);
+    rawError('Promesa rechazada sin manejar:', reason);
 });
 
 startNeeko();
