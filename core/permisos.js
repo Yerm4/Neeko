@@ -4,6 +4,7 @@ import {
     registrarMapeoLidPn,
     obtenerVariantesUsuario
 } from '#core/helpers.js';
+import { safelyResponse } from '#core/response.js';
 
 export const cacheGroup = new Map();
 const CACHE_GROUP = 3 * 60 * 1000;
@@ -26,7 +27,78 @@ export function isAllowedChat(msg, chatId) {
     return Boolean(SETTINGS.permitirChatsPrivados);
 }
 
-export async function isNeekoAdmin(sock, chatId) {
+/**
+ * Validación 1: ¿Quién envía el comando tiene permiso para darle órdenes a Neeko?
+ * Cumple si:
+ * - El mensaje proviene de la propia cuenta del bot (msg.key.fromMe === true)
+ * - Está en SETTINGS.adminJids (dueños / admins ficticios)
+ * - Es admin o superadmin real del grupo (solo cuando chatId es un grupo)
+ */
+export async function isAuthorized(
+    sock,
+    chatId,
+    rawUserId,
+    rawAltId = null,
+    preResolvedIdentities = null,
+    msg = null
+) {
+    if (msg?.key?.fromMe === true) {
+        return true;
+    }
+
+    if (!rawUserId && !rawAltId) {
+        return false;
+    }
+
+    const identidades = preResolvedIdentities || await obtenerVariantesUsuario(sock, rawUserId, rawAltId);
+    const variantesUsuario = identidades?.jids?.size
+        ? identidades.jids
+        : new Set([rawUserId, rawAltId].filter(Boolean).map(jidNormalizedUser));
+
+    // Dueños / admins ficticios globales configurados en SETTINGS.adminJids (PN o LID)
+    for (const ownerRaw of SETTINGS.adminJids || []) {
+        if (!ownerRaw) continue;
+        const ownerNorm = jidNormalizedUser(ownerRaw);
+        if (variantesUsuario.has(ownerNorm)) return true;
+
+        const ownerVariantes = await obtenerVariantesUsuario(sock, ownerNorm);
+        for (const v of ownerVariantes.jids) {
+            if (variantesUsuario.has(v)) return true;
+        }
+    }
+
+    // En chats privados no existen admins de grupo
+    if (!chatId || !chatId.endsWith(SETTINGS.groupSuffix)) {
+        return false;
+    }
+
+    let thisGroup = cacheGroup.get(chatId);
+
+    if (!thisGroup || thisGroup.expiresAt < Date.now()) {
+        const ok = await updateAdmins(sock, chatId);
+        if (!ok) return false;
+        thisGroup = cacheGroup.get(chatId);
+        if (!thisGroup) return false;
+    }
+
+    for (const userId of variantesUsuario) {
+        if (thisGroup.superadmins.has(userId) || thisGroup.admins.has(userId)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+/**
+ * Validación 2: ¿La cuenta real de Neeko es admin o superadmin en WhatsApp dentro del grupo?
+ * Consulta únicamente groupMetadata.participants sin mirar SETTINGS.adminJids ni fromMe.
+ */
+export async function isBotAdmin(sock, chatId) {
+    if (!chatId || !chatId.endsWith(SETTINGS.groupSuffix)) {
+        return false;
+    }
+
     let thisGroup = cacheGroup.get(chatId);
 
     if (!thisGroup || thisGroup.expiresAt < Date.now()) {
@@ -61,42 +133,16 @@ export async function isNeekoAdmin(sock, chatId) {
     return false;
 }
 
-export async function isAdmin(sock, chatId, rawUserId, rawAltId = null, preResolvedIdentities = null) {
-    if (!rawUserId && !rawAltId) return false;
-
-    const identidades = preResolvedIdentities || await obtenerVariantesUsuario(sock, rawUserId, rawAltId);
-    const variantesUsuario = identidades?.jids?.size
-        ? identidades.jids
-        : new Set([rawUserId, rawAltId].filter(Boolean).map(jidNormalizedUser));
-
-    // Verificar si coincide con los dueños/admins globales configurados en SETTINGS.adminJids (PN o LID)
-    for (const ownerRaw of SETTINGS.adminJids || []) {
-        if (!ownerRaw) continue;
-        const ownerNorm = jidNormalizedUser(ownerRaw);
-        if (variantesUsuario.has(ownerNorm)) return true;
-
-        const ownerVariantes = await obtenerVariantesUsuario(sock, ownerNorm);
-        for (const v of ownerVariantes.jids) {
-            if (variantesUsuario.has(v)) return true;
-        }
+/**
+ * 80% ignora en silencio para evitar spam en grupos grandes;
+ * 20% responde con el mensaje clásico de rechazo.
+ */
+export async function responderNoAutorizado(sock, msg, probabilidadRespuesta = 0.2) {
+    if (Math.random() >= probabilidadRespuesta) {
+        return false;
     }
-
-    let thisGroup = cacheGroup.get(chatId);
-
-    if (!thisGroup || thisGroup.expiresAt < Date.now()) {
-        const ok = await updateAdmins(sock, chatId);
-        if (!ok) return false;
-        thisGroup = cacheGroup.get(chatId);
-        if (!thisGroup) return false;
-    }
-
-    for (const userId of variantesUsuario) {
-        if (thisGroup.superadmins.has(userId) || thisGroup.admins.has(userId)) {
-            return true;
-        }
-    }
-
-    return false;
+    await safelyResponse(sock, msg, 'Neeko no cree que seas admin', true);
+    return true;
 }
 
 export async function updateAdmins(sock, chatId) {

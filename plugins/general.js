@@ -5,7 +5,7 @@ export const infoCmd = {
     name: 'info',
     triggers: ['!info'],
     cooldown: 3 * 1000,
-    onlyAdmin: false,
+    onlyAuthorized: false,
     onlyGroup: false,
 
     async execute(ctx) {
@@ -26,7 +26,7 @@ export const helpCmd = {
     name: 'help',
     triggers: ['!help'],
     cooldown: 5 * 1000,
-    onlyAdmin: false,
+    onlyAuthorized: false,
     onlyGroup: false,
 
     async execute(ctx) {

@@ -13,7 +13,7 @@ export const welcomeCmd = {
     name: 'welcome',
     triggers: ['!welcome'],
     cooldown: 3 * 1000,
-    onlyAdmin: true,
+    onlyAuthorized: true,
     onlyGroup: true,
 
     async execute(ctx) {
@@ -53,7 +53,7 @@ export const goodbyeCmd = {
     name: 'goodbye',
     triggers: ['!goodbye'],
     cooldown: 3 * 1000,
-    onlyAdmin: true,
+    onlyAuthorized: true,
     onlyGroup: true,
 
     async execute(ctx) {
@@ -93,7 +93,7 @@ export const setWelcomeCmd = {
     name: 'setwelcome',
     triggers: ['!setwelcome'],
     cooldown: 3 * 1000,
-    onlyAdmin: true,
+    onlyAuthorized: true,
     onlyGroup: true,
 
     async execute(ctx) {
@@ -126,7 +126,7 @@ export const setGoodbyeCmd = {
     name: 'setgoodbye',
     triggers: ['!setgoodbye'],
     cooldown: 3 * 1000,
-    onlyAdmin: true,
+    onlyAuthorized: true,
     onlyGroup: true,
 
     async execute(ctx) {
@@ -159,7 +159,7 @@ export const setKickCmd = {
     name: 'setkick',
     triggers: ['!setkick'],
     cooldown: 3 * 1000,
-    onlyAdmin: true,
+    onlyAuthorized: true,
     onlyGroup: true,
 
     async execute(ctx) {
@@ -203,7 +203,7 @@ export const testWelcomeCmd = {
     name: 'test.welcome',
     triggers: ['!test.welcome'],
     cooldown: 3 * 1000,
-    onlyAdmin: true,
+    onlyAuthorized: true,
     onlyGroup: true,
 
     async execute(ctx) {
@@ -217,7 +217,7 @@ export const testGoodbyeCmd = {
     name: 'test.goodbye',
     triggers: ['!test.goodbye'],
     cooldown: 3 * 1000,
-    onlyAdmin: true,
+    onlyAuthorized: true,
     onlyGroup: true,
 
     async execute(ctx) {
@@ -231,7 +231,7 @@ export const testKickCmd = {
     name: 'test.kick',
     triggers: ['!test.kick'],
     cooldown: 3 * 1000,
-    onlyAdmin: true,
+    onlyAuthorized: true,
     onlyGroup: true,
 
     async execute(ctx) {
@@ -245,7 +245,7 @@ export const testLlegadaCmd = {
     name: 'test.llegada',
     triggers: ['!test.llegada', '!test.neeko'],
     cooldown: 3 * 1000,
-    onlyAdmin: true,
+    onlyAuthorized: true,
     onlyGroup: true,
 
     async execute(ctx) {

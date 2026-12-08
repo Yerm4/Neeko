@@ -51,7 +51,7 @@ export const ytmp3Cmd = {
     name: 'ytmp3',
     triggers: ['!ytmp3'],
     cooldown: 10 * 1000,
-    onlyAdmin: false,
+    onlyAuthorized: false,
     onlyGroup: false,
 
     async execute(ctx) {

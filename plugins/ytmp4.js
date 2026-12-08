@@ -44,7 +44,7 @@ export const ytmp4Cmd = {
     name: 'ytmp4',
     triggers: ['!ytmp4', '!yt', '!yts', '!ytshort'],
     cooldown: 10 * 1000,
-    onlyAdmin: false,
+    onlyAuthorized: false,
     onlyGroup: false,
 
     async execute(ctx) {

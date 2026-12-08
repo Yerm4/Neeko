@@ -1,4 +1,4 @@
-import { readFile } from 'fs/promises';
+/*import { readFile } from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import { safelyResponse } from '#core/response.js';
@@ -44,4 +44,4 @@ export async function manejarImagen(ctx) {
     }
 
     return true;
-}
+}*/

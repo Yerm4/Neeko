@@ -317,7 +317,7 @@ export const neekoCmd = {
     name: 'neeko',
     triggers: ['!ai', '!neeko'],
     cooldown: 8 * 1000,
-    onlyAdmin: false,
+    onlyAuthorized: false,
     onlyGroup: true,
 
     async execute(ctx) {

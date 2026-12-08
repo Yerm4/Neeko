@@ -72,7 +72,7 @@ export const pfpCmd = {
     name: 'pfp',
     triggers: ['!pfp', '!pfpnum', '!avatar', '!foto'],
     cooldown: 5 * 1000,
-    onlyAdmin: false,
+    onlyAuthorized: false,
     onlyGroup: false,
 
     async execute(ctx) {

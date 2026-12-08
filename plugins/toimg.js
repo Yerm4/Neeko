@@ -25,7 +25,7 @@ export const toImgCmd = {
     name: 'toimg',
     triggers: ['!toimg', '!img', '!stickerimg'],
     cooldown: 5 * 1000,
-    onlyAdmin: false,
+    onlyAuthorized: false,
     onlyGroup: false,
 
     async execute(ctx) {

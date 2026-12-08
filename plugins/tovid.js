@@ -118,7 +118,7 @@ export const toVidCmd = {
     name: 'tovid',
     triggers: ['!tovid', '!tomp4', '!tovideo', '!stickervid'],
     cooldown: 6 * 1000,
-    onlyAdmin: false,
+    onlyAuthorized: false,
     onlyGroup: false,
 
     async execute(ctx) {

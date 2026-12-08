@@ -55,7 +55,7 @@ export const viewCmd = {
     name: 'view',
     triggers: ['!view', '!ver', '!vv'],
     cooldown: 4 * 1000,
-    onlyAdmin: false,
+    onlyAuthorized: false,
     onlyGroup: false,
 
     async execute(ctx) {

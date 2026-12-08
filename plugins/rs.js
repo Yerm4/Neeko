@@ -1,6 +1,6 @@
 import { obtenerStickerAleatorio, contarStickers } from '#core/database.js';
 import { getGroupConfig, updateGroupConfig } from '#core/groupEvents.js';
-import { isAdmin } from '#core/permisos.js';
+import { isAuthorized, responderNoAutorizado } from '#core/permisos.js';
 import { sendSoundSticker } from '#core/soundSticker.js';
 import { safelyResponse } from '#core/response.js';
 
@@ -14,11 +14,11 @@ export const randomStickerCmd = {
     name: 'rs',
     triggers: ['!rs', '!randomsticker'],
     cooldown: 3 * 1000,
-    onlyAdmin: false,
+    onlyAuthorized: false,
     onlyGroup: false,
 
     async execute(ctx) {
-        const { sock, msg, chatId, text } = ctx;
+        const { sock, msg, chatId, text, senderId, senderAlt, senderIdentities } = ctx;
         const arg = text.trim().split(/\s+/)[1]?.toLowerCase();
         const esGrupo = chatId.endsWith('@g.us');
 
@@ -34,9 +34,17 @@ export const randomStickerCmd = {
                 return;
             }
 
-            const senderId = msg.key?.participant || msg.participant;
-            if (!(await isAdmin(sock, chatId, senderId))) {
-                await safelyResponse(sock, msg, 'Neeko no cree que seas admin', true);
+            const autorizado = await isAuthorized(
+                sock,
+                chatId,
+                senderId,
+                senderAlt,
+                senderIdentities,
+                msg
+            );
+
+            if (!autorizado) {
+                await responderNoAutorizado(sock, msg);
                 return;
             }
 

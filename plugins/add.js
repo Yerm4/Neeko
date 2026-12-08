@@ -5,7 +5,6 @@ import {
     obtenerVariantesUsuario,
     registrarMapeoLidPn
 } from '#core/helpers.js';
-import { isNeekoAdmin } from '#core/permisos.js';
 
 const ADD_TIMEOUT_MS = 20 * 1000;
 
@@ -29,7 +28,8 @@ export const addCmd = {
     name: 'add',
     triggers: ['!add', '!añadir'],
     cooldown: 5 * 1000,
-    onlyAdmin: true,
+    onlyAuthorized: true,
+    onlyBotAdmin: true,
     onlyGroup: true,
 
     async execute(ctx) {
@@ -42,16 +42,6 @@ export const addCmd = {
                 sock,
                 msg,
                 'Escribe un número válido con código de país.\nEjemplo: *!add +58 412-156 9143* o *!add 04121569143*',
-                true
-            );
-            return;
-        }
-
-        if (!(await isNeekoAdmin(sock, chatId))) {
-            await safelyResponse(
-                sock,
-                msg,
-                'Neeko necesita ser administradora para añadir usuarios al grupo.',
                 true
             );
             return;

@@ -58,7 +58,7 @@ export const igCmd = {
     name: 'ig',
     triggers: ['!ig', '!insta', '!reel'],
     cooldown: 10 * 1000,
-    onlyAdmin: false,
+    onlyAuthorized: false,
     onlyGroup: false,
 
     async execute(ctx) {

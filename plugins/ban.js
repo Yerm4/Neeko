@@ -5,7 +5,6 @@ import {
     extraerDestinosTexto,
     registrarMapeoLidPn
 } from '#core/helpers.js';
-import { isNeekoAdmin } from '#core/permisos.js';
 
 const MAX_BAN_TARGETS = 5;
 const LID_CACHE_TTL_MS = 10 * 60 * 1000;
@@ -35,7 +34,8 @@ export const banCmd = {
     name: 'ban',
     triggers: ['!ban', '!kick'],
     cooldown: 5 * 1000,
-    onlyAdmin: true,
+    onlyAuthorized: true,
+    onlyBotAdmin: true,
     onlyGroup: true,
 
     async execute(ctx) {
@@ -66,16 +66,6 @@ export const banCmd = {
                 sock,
                 msg,
                 `Solo puedes expulsar un máximo de *${MAX_BAN_TARGETS}* usuarios a la vez.`,
-                true
-            );
-            return;
-        }
-
-        if (!(await isNeekoAdmin(sock, chatId))) {
-            await safelyResponse(
-                sock,
-                msg,
-                'Neeko necesita ser administradora para expulsar usuarios.',
                 true
             );
             return;

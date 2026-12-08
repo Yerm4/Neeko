@@ -119,7 +119,7 @@ export const muteCmd = {
     name: 'mute',
     triggers: ['!mute', '!silenciar'],
     cooldown: 3 * 1000,
-    onlyAdmin: true,
+    onlyAuthorized: true,
     onlyGroup: true,
 
     async execute(ctx) {
@@ -206,7 +206,7 @@ export const unmuteCmd = {
     name: 'unmute',
     triggers: ['!unmute', '!desilenciar'],
     cooldown: 3 * 1000,
-    onlyAdmin: true,
+    onlyAuthorized: true,
     onlyGroup: true,
 
     async execute(ctx) {
@@ -255,7 +255,7 @@ export const mutelistCmd = {
     name: 'mutelist',
     triggers: ['!mutelist', '!silenciados'],
     cooldown: 3 * 1000,
-    onlyAdmin: true,
+    onlyAuthorized: true,
     onlyGroup: true,
 
     async execute(ctx) {

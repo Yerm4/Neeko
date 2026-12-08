@@ -61,7 +61,7 @@ export const fbCmd = {
     name: 'fb',
     triggers: ['!fb', '!facebook'],
     cooldown: 10 * 1000,
-    onlyAdmin: false,
+    onlyAuthorized: false,
     onlyGroup: false,
 
     async execute(ctx) {

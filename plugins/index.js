@@ -1,5 +1,9 @@
 ﻿import { isSpam } from '#core/cooldown.js';
-import { isAdmin } from '#core/permisos.js';
+import {
+    isAuthorized,
+    isBotAdmin,
+    responderNoAutorizado
+} from '#core/permisos.js';
 import { safelyResponse } from '#core/response.js';
 import { isUserMuted } from '#core/mute.js';
 import { obtenerVariantesUsuario } from '#core/helpers.js';
@@ -130,9 +134,28 @@ export async function processCmd(ctx) {
         return;
     }
 
-    if (cmd.onlyAdmin) {
-        if (!(await isAdmin(sock, chatId, senderId, senderAlt, senderIdentities))) {
-            await safelyResponse(sock, msg, 'Neeko no cree que seas admin', true);
+    // 1. Validación de quién envía el comando (Categoría A y Categoría B)
+    if (cmd.onlyAuthorized || cmd.onlyBotAdmin) {
+        const autorizado = await isAuthorized(
+            sock,
+            chatId,
+            senderId,
+            senderAlt,
+            senderIdentities,
+            msg
+        );
+
+        if (!autorizado) {
+            await responderNoAutorizado(sock, msg);
+            return;
+        }
+    }
+
+    // 2. Validación de rol admin real de Neeko en WhatsApp (solo Categoría B)
+    if (cmd.onlyBotAdmin && isGroup) {
+        const botEsAdmin = await isBotAdmin(sock, chatId);
+        if (!botEsAdmin) {
+            await safelyResponse(sock, msg, 'Neeko necesita admin :(', true);
             return;
         }
     }

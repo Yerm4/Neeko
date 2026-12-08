@@ -77,7 +77,7 @@ export const stickerCmd = {
     name: 'sticker',
     triggers: ['!sticker', '!s'],
     cooldown: 5 * 1000,
-    onlyAdmin: false,
+    onlyAuthorized: false,
     onlyGroup: false,
 
     async execute(ctx) {

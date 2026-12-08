@@ -45,7 +45,7 @@ export const gelbooruCmd = {
     name: "gelbooru",
     triggers: ["!gb", "!gelbooru"],
     cooldown: 8 * 1000,
-    onlyAdmin: false,
+    onlyAuthorized: false,
     onlyGroup: false,
     async execute(ctx) {
         const { sock, msg, chatId, rawText} = ctx

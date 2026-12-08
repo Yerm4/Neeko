@@ -5,8 +5,8 @@ export const cacheCmd = {
     name: "cache",
     triggers: ["!cache"],
     cooldown: 45 * 1000,
+    onlyAuthorized: false,
     onlyGroup: true, 
-    onlyAdmin: false,
     async execute(ctx) {
         const { sock, msg, chatId } = ctx;
 

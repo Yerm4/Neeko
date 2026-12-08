@@ -245,7 +245,7 @@ export const saCmd = {
     name: 'sa',
     triggers: ['!sa', '!stickeraudio'],
     cooldown: 6 * 1000,
-    onlyAdmin: false,
+    onlyAuthorized: false,
     onlyGroup: false,
 
     async execute(ctx) {

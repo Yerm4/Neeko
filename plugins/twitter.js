@@ -272,7 +272,7 @@ export const twitterCmd = {
     name: 'x',
     triggers: ['!x', '!tw', '!twitter'],
     cooldown: 10 * 1000,
-    onlyAdmin: false,
+    onlyAuthorized: false,
     onlyGroup: false,
 
     async execute(ctx) {

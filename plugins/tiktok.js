@@ -58,7 +58,7 @@ export const tiktokCmd = {
     name: 'dl',
     triggers: ['!tik', '!tt'],
     cooldown: 10 * 1000,
-    onlyAdmin: false,
+    onlyAuthorized: false,
     onlyGroup: false,
 
     async execute(ctx) {
