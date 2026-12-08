@@ -11,11 +11,12 @@ import {
 } from '@whiskeysockets/baileys';
 import { safelyResponse } from '#core/response.js';
 import { asegurarVideoCompatibleWhatsApp } from '#core/videoNormalize.js';
+import { ejecutarEnColaDescarga, ColaDescargasLlenaError } from '#core/downloadQueue.js';
 
 const execFileAsync = promisify(execFile);
 
-const MAX_DURATION_SEC = 300; // 5 minutos
-const MAX_SIZE_BYTES = 35 * 1024 * 1024; // ~35 MB
+const MAX_DURATION_SEC = 150; // 2.5 minutos
+const MAX_SIZE_BYTES = 25 * 1024 * 1024; // ~25 MB
 const MAX_SIZE_MB = Math.floor(MAX_SIZE_BYTES / (1024 * 1024));
 const MAX_IMAGES = 5;
 const MAX_IMAGE_BYTES = 15 * 1024 * 1024; // 15 MB por imagen
@@ -97,7 +98,6 @@ async function fetchJsonConTimeout(url, timeoutMs = 8000) {
 }
 
 async function obtenerImagenesTweet(tweetId) {
-    // 1. Intentar con FxTwitter API
     const fxData = await fetchJsonConTimeout(`https://api.fxtwitter.com/status/${tweetId}`);
     const tweet = fxData?.tweet;
 
@@ -132,7 +132,6 @@ async function obtenerImagenesTweet(tweetId) {
         return null;
     }
 
-    // 2. Respaldo con Twitter Syndication
     const token = ((Number(tweetId) / 1e15) * Math.PI).toString(36).replace(/(0+|\.)/g, '');
     const synData = await fetchJsonConTimeout(
         `https://cdn.syndication.twimg.com/tweet-result?id=${tweetId}&token=${token}`
@@ -209,9 +208,6 @@ async function descargarImagenBuffer(rawUrl) {
     return null;
 }
 
-/**
- * Envía 2 o más imágenes agrupadas en un álbum nativo de WhatsApp (albumMessage).
- */
 async function enviarAlbumNativo(sock, chatId, msg, descargadas, caption) {
     if (!proto?.Message?.AlbumMessage) {
         throw new Error('AlbumMessage no soportado en esta versión de Baileys');
@@ -295,7 +291,6 @@ export const twitterCmd = {
         }
 
         const { url, tweetId } = infoUrl;
-        await fs.mkdir(TEMP_DIR, { recursive: true });
         const idArchivo = `x_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
         const plantillaSalida = path.join(TEMP_DIR, `${idArchivo}.%(ext)s`);
 
@@ -303,7 +298,7 @@ export const twitterCmd = {
             await sock.readMessages([msg.key]);
             await sock.sendPresenceUpdate('composing', chatId);
 
-            // 1. Verificar primero si el post (o su cita si no tiene media) contiene fotos
+            // 1. Fotos: ligeras y sin ffmpeg, salen directo sin ocupar la cola pesada
             const packImagenes = await obtenerImagenesTweet(tweetId);
             if (packImagenes && packImagenes.imagenes.length > 0) {
                 const descargadas = [];
@@ -358,134 +353,146 @@ export const twitterCmd = {
                 }
             }
 
-            // 2. Si no tiene imágenes (o es video/GIF), continuar con yt-dlp + ffmpeg
-            const cookiesArgs = await obtenerArgsCookies();
+            // 2. Video o GIF: entra en la cola global y se sube por stream desde disco
+            await ejecutarEnColaDescarga(async () => {
+                await fs.mkdir(TEMP_DIR, { recursive: true });
+                const cookiesArgs = await obtenerArgsCookies();
 
-            const { stdout: infoRaw } = await execFileAsync(
-                'yt-dlp',
-                [
-                    ...cookiesArgs,
-                    '--playlist-items', '1',
-                    '--no-warnings',
-                    '--socket-timeout', '15',
-                    '--print', '%(duration)s\t%(filesize,filesize_approx)s\t%(title)s',
-                    url
-                ],
-                { timeout: 25_000, maxBuffer: 10 * 1024 * 1024 }
-            );
-
-            const lineaMeta = (infoRaw || '').trim().split('\n').pop() || '';
-            const [durRaw = '', sizeRaw = '', tituloRaw = ''] = lineaMeta.split('\t');
-
-            const duracion = Number(durRaw);
-            if (Number.isFinite(duracion) && duracion > MAX_DURATION_SEC) {
-                await sock.sendPresenceUpdate('paused', chatId);
-                await safelyResponse(
-                    sock,
-                    msg,
-                    `El video dura *${Math.round(duracion)}s* y el límite es de *${MAX_DURATION_SEC}s* (5 minutos).`,
-                    true
+                const { stdout: infoRaw } = await execFileAsync(
+                    'yt-dlp',
+                    [
+                        ...cookiesArgs,
+                        '--playlist-items', '1',
+                        '--no-warnings',
+                        '--socket-timeout', '15',
+                        '--print', '%(duration)s\t%(filesize,filesize_approx)s\t%(title)s',
+                        url
+                    ],
+                    { timeout: 25_000, maxBuffer: 10 * 1024 * 1024 }
                 );
-                return;
-            }
 
-            const tamanoEstimado = Number(sizeRaw);
-            if (Number.isFinite(tamanoEstimado) && tamanoEstimado > MAX_SIZE_BYTES) {
-                const mb = (tamanoEstimado / (1024 * 1024)).toFixed(1);
-                await sock.sendPresenceUpdate('paused', chatId);
-                await safelyResponse(
-                    sock,
-                    msg,
-                    `El video pesa aprox. *${mb} MB* y el límite es de *${MAX_SIZE_MB} MB*.`,
-                    true
-                );
-                return;
-            }
+                const lineaMeta = (infoRaw || '').trim().split('\n').pop() || '';
+                const [durRaw = '', sizeRaw = '', tituloRaw = ''] = lineaMeta.split('\t');
 
-            await execFileAsync(
-                'yt-dlp',
-                [
-                    ...cookiesArgs,
-                    '--playlist-items', '1',
-                    '--socket-timeout', '15',
-                    '--max-filesize', `${MAX_SIZE_MB}M`,
-                    '-f', 'bestvideo[height<=720][vcodec^=avc]+bestaudio[acodec^=mp4a]/best[height<=720][vcodec^=avc][acodec^=mp4a]/bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best[height<=720]/best',
-                    '--merge-output-format', 'mp4',
-                    '-o', plantillaSalida,
-                    url
-                ],
-                { timeout: 120_000, maxBuffer: 10 * 1024 * 1024 }
-            );
-
-            const archivos = await fs.readdir(TEMP_DIR);
-            const archivoDescargado = archivos.find(
-                (f) => f.startsWith(`${idArchivo}.`) && !f.includes('_wa.')
-            );
-
-            if (!archivoDescargado) {
-                await sock.sendPresenceUpdate('paused', chatId);
-                await safelyResponse(
-                    sock,
-                    msg,
-                    `No se generó el archivo (puede superar los *${MAX_SIZE_MB} MB* o requerir inicio de sesión).`,
-                    true
-                );
-                return;
-            }
-
-            const rutaOriginal = path.join(TEMP_DIR, archivoDescargado);
-            const statOriginal = await fs.stat(rutaOriginal);
-
-            if (statOriginal.size > MAX_SIZE_BYTES) {
-                await sock.sendPresenceUpdate('paused', chatId);
-                await safelyResponse(
-                    sock,
-                    msg,
-                    `El archivo pesa *${(statOriginal.size / (1024 * 1024)).toFixed(1)} MB* y supera el límite de *${MAX_SIZE_MB} MB*.`,
-                    true
-                );
-                return;
-            }
-
-            const rutaNormalizada = path.join(TEMP_DIR, `${idArchivo}_wa.mp4`);
-            const { hasAudio } = await asegurarVideoCompatibleWhatsApp(
-                rutaOriginal,
-                rutaNormalizada
-            );
-            const esGif = !hasAudio;
-
-            const statFinal = await fs.stat(rutaNormalizada);
-            if (!statFinal.size || statFinal.size > MAX_SIZE_BYTES) {
-                await sock.sendPresenceUpdate('paused', chatId);
-                await safelyResponse(
-                    sock,
-                    msg,
-                    `El archivo final no es válido o supera el límite de *${MAX_SIZE_MB} MB*.`,
-                    true
-                );
-                return;
-            }
-
-            const titulo = (tituloRaw && tituloRaw !== 'NA' ? tituloRaw : esGif ? 'GIF de X' : 'Video de X').slice(0, 120);
-            const bufferFinal = await fs.readFile(rutaNormalizada);
-
-            await sock.sendPresenceUpdate('paused', chatId);
-            await sock.sendMessage(
-                chatId,
-                {
-                    video: bufferFinal,
-                    mimetype: 'video/mp4',
-                    gifPlayback: esGif,
-                    caption: titulo
-                },
-                {
-                    quoted: msg,
-                    mediaUploadTimeoutMs: 180_000
+                const duracion = Number(durRaw);
+                if (Number.isFinite(duracion) && duracion > MAX_DURATION_SEC) {
+                    await sock.sendPresenceUpdate('paused', chatId);
+                    await safelyResponse(
+                        sock,
+                        msg,
+                        `El video dura *${Math.round(duracion)}s* y el límite es de *${MAX_DURATION_SEC}s* (2.5 minutos).`,
+                        true
+                    );
+                    return;
                 }
-            );
+
+                const tamanoEstimado = Number(sizeRaw);
+                if (Number.isFinite(tamanoEstimado) && tamanoEstimado > MAX_SIZE_BYTES) {
+                    const mb = (tamanoEstimado / (1024 * 1024)).toFixed(1);
+                    await sock.sendPresenceUpdate('paused', chatId);
+                    await safelyResponse(
+                        sock,
+                        msg,
+                        `El video pesa aprox. *${mb} MB* y el límite es de *${MAX_SIZE_MB} MB*.`,
+                        true
+                    );
+                    return;
+                }
+
+                await execFileAsync(
+                    'yt-dlp',
+                    [
+                        ...cookiesArgs,
+                        '--playlist-items', '1',
+                        '--socket-timeout', '15',
+                        '--max-filesize', `${MAX_SIZE_MB}M`,
+                        '-f', 'bestvideo[height<=720][vcodec^=avc]+bestaudio[acodec^=mp4a]/best[height<=720][vcodec^=avc][acodec^=mp4a]/bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best[height<=720]/best',
+                        '--merge-output-format', 'mp4',
+                        '-o', plantillaSalida,
+                        url
+                    ],
+                    { timeout: 120_000, maxBuffer: 10 * 1024 * 1024 }
+                );
+
+                const archivos = await fs.readdir(TEMP_DIR);
+                const archivoDescargado = archivos.find(
+                    (f) => f.startsWith(`${idArchivo}.`) && !f.includes('_wa.')
+                );
+
+                if (!archivoDescargado) {
+                    await sock.sendPresenceUpdate('paused', chatId);
+                    await safelyResponse(
+                        sock,
+                        msg,
+                        `No se generó el archivo (puede superar los *${MAX_SIZE_MB} MB* o requerir inicio de sesión).`,
+                        true
+                    );
+                    return;
+                }
+
+                const rutaOriginal = path.join(TEMP_DIR, archivoDescargado);
+                const statOriginal = await fs.stat(rutaOriginal);
+
+                if (statOriginal.size > MAX_SIZE_BYTES) {
+                    await sock.sendPresenceUpdate('paused', chatId);
+                    await safelyResponse(
+                        sock,
+                        msg,
+                        `El archivo pesa *${(statOriginal.size / (1024 * 1024)).toFixed(1)} MB* y supera el límite de *${MAX_SIZE_MB} MB*.`,
+                        true
+                    );
+                    return;
+                }
+
+                const rutaNormalizada = path.join(TEMP_DIR, `${idArchivo}_wa.mp4`);
+                const { hasAudio } = await asegurarVideoCompatibleWhatsApp(
+                    rutaOriginal,
+                    rutaNormalizada
+                );
+                await fs.unlink(rutaOriginal).catch(() => {});
+                const esGif = !hasAudio;
+
+                const statFinal = await fs.stat(rutaNormalizada);
+                if (!statFinal.size || statFinal.size > MAX_SIZE_BYTES) {
+                    await sock.sendPresenceUpdate('paused', chatId);
+                    await safelyResponse(
+                        sock,
+                        msg,
+                        `El archivo final no es válido o supera el límite de *${MAX_SIZE_MB} MB*.`,
+                        true
+                    );
+                    return;
+                }
+
+                const titulo = (tituloRaw && tituloRaw !== 'NA' ? tituloRaw : esGif ? 'GIF de X' : 'Video de X').slice(0, 120);
+
+                await sock.sendPresenceUpdate('paused', chatId);
+                await sock.sendMessage(
+                    chatId,
+                    {
+                        video: { url: rutaNormalizada },
+                        mimetype: 'video/mp4',
+                        gifPlayback: esGif,
+                        caption: titulo
+                    },
+                    {
+                        quoted: msg,
+                        mediaUploadTimeoutMs: 180_000
+                    }
+                );
+            });
         } catch (error) {
+            await sock.sendPresenceUpdate('paused', chatId).catch(() => {});
+            if (error instanceof ColaDescargasLlenaError) {
+                await safelyResponse(
+                    sock,
+                    msg,
+                    'Hay varias descargas en curso ahora mismo. Intenta de nuevo en unos segundos.',
+                    true
+                );
+                return;
+            }
             console.error('Error en comando x:', error?.stderr || error);
-            await sock.sendPresenceUpdate('paused', chatId);
             await safelyResponse(
                 sock,
                 msg,

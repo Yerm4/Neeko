@@ -4,11 +4,12 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { safelyResponse } from '#core/response.js';
+import { ejecutarEnColaDescarga, ColaDescargasLlenaError } from '#core/downloadQueue.js';
 
 const execFileAsync = promisify(execFile);
 
-const MAX_DURATION_SEC = 600; // 10 minutos
-const MAX_SIZE_BYTES = 25 * 1024 * 1024; // ~25 MB
+const MAX_DURATION_SEC = 360; // 6 minutos
+const MAX_SIZE_BYTES = 15 * 1024 * 1024; // ~15 MB
 const MAX_SIZE_MB = Math.floor(MAX_SIZE_BYTES / (1024 * 1024));
 const TEMP_DIR = path.join(os.tmpdir(), 'neeko-ytdlp');
 
@@ -61,122 +62,129 @@ export const ytmp3Cmd = {
             await safelyResponse(
                 sock,
                 msg,
-                'Envía un enlace de YouTube o YouTube Music válido. Ejemplo: *!mp3 https://youtu.be/...*',
+                'Envía un enlace de YouTube o YouTube Music válido. Ejemplo: *!ytmp3 https://youtu.be/...*',
                 true
             );
             return;
         }
 
-        await fs.mkdir(TEMP_DIR, { recursive: true });
         const idArchivo = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
         const plantillaSalida = path.join(TEMP_DIR, `${idArchivo}.%(ext)s`);
 
         try {
-            await sock.readMessages([msg.key]);
-            await sock.sendPresenceUpdate('composing', chatId);
+            await ejecutarEnColaDescarga(async () => {
+                await fs.mkdir(TEMP_DIR, { recursive: true });
+                await sock.readMessages([msg.key]);
+                await sock.sendPresenceUpdate('composing', chatId);
 
-            // 1. Revisar metadatos rápido (duración y título)
-            const { stdout: infoRaw } = await execFileAsync(
-                'yt-dlp',
-                [
-                    '--no-playlist',
-                    '--no-warnings',
-                    '--socket-timeout',
-                    '15',
-                    '--print',
-                    '%(duration)s\t%(title)s',
-                    url
-                ],
-                { timeout: 25_000, maxBuffer: 10 * 1024 * 1024 }
-            );
-
-            const lineaMeta = (infoRaw || '').trim().split('\n').pop() || '';
-            const [durRaw = '', tituloRaw = ''] = lineaMeta.split('\t');
-
-            const duracion = Number(durRaw);
-            if (Number.isFinite(duracion) && duracion > MAX_DURATION_SEC) {
-                await sock.sendPresenceUpdate('paused', chatId);
-                await safelyResponse(
-                    sock,
-                    msg,
-                    `El audio dura *${Math.round(duracion)}s* y el límite es de *${MAX_DURATION_SEC}s* (${MAX_DURATION_SEC / 60} min).`,
-                    true
+                const { stdout: infoRaw } = await execFileAsync(
+                    'yt-dlp',
+                    [
+                        '--no-playlist',
+                        '--no-warnings',
+                        '--socket-timeout',
+                        '15',
+                        '--print',
+                        '%(duration)s\t%(title)s',
+                        url
+                    ],
+                    { timeout: 25_000, maxBuffer: 10 * 1024 * 1024 }
                 );
-                return;
-            }
 
-            // 2. Extraer mejor pista de audio y convertir a MP3 (128 kbps para cuidar peso y CPU en Termux)
-            await execFileAsync(
-                'yt-dlp',
-                [
-                    '--no-playlist',
-                    '--socket-timeout',
-                    '15',
-                    '-f',
-                    'bestaudio/best',
-                    '-x',
-                    '--audio-format',
-                    'mp3',
-                    '--audio-quality',
-                    '128K',
-                    '-o',
-                    plantillaSalida,
-                    url
-                ],
-                { timeout: 120_000, maxBuffer: 10 * 1024 * 1024 }
-            );
+                const lineaMeta = (infoRaw || '').trim().split('\n').pop() || '';
+                const [durRaw = '', tituloRaw = ''] = lineaMeta.split('\t');
 
-            const archivos = await fs.readdir(TEMP_DIR);
-            const archivoDescargado = archivos.find((f) => f.startsWith(`${idArchivo}.`));
-
-            if (!archivoDescargado) {
-                await sock.sendPresenceUpdate('paused', chatId);
-                await safelyResponse(
-                    sock,
-                    msg,
-                    'No se pudo generar el archivo MP3. Verifica que `ffmpeg` esté instalado en Termux.',
-                    true
-                );
-                return;
-            }
-
-            const rutaFinal = path.join(TEMP_DIR, archivoDescargado);
-            const stat = await fs.stat(rutaFinal);
-
-            if (stat.size > MAX_SIZE_BYTES) {
-                await fs.unlink(rutaFinal).catch(() => {});
-                await sock.sendPresenceUpdate('paused', chatId);
-                await safelyResponse(
-                    sock,
-                    msg,
-                    `El MP3 pesa *${(stat.size / (1024 * 1024)).toFixed(1)} MB* y supera el límite de *${MAX_SIZE_MB} MB*.`,
-                    true
-                );
-                return;
-            }
-
-            const titulo = (tituloRaw && tituloRaw !== 'NA' ? tituloRaw : 'Audio de YouTube').slice(0, 120);
-            const nombreArchivo = `${sanitizarNombreArchivo(titulo)}.mp3`;
-            const bufferAudio = await fs.readFile(rutaFinal);
-            await fs.unlink(rutaFinal).catch(() => {});
-
-            await sock.sendPresenceUpdate('paused', chatId);
-            await sock.sendMessage(
-                chatId,
-                {
-                    audio: bufferAudio,
-                    mimetype: 'audio/mpeg',
-                    ptt: false,
-                    fileName: nombreArchivo
-                },
-                {
-                    quoted: msg,
-                    mediaUploadTimeoutMs: 120_000
+                const duracion = Number(durRaw);
+                if (Number.isFinite(duracion) && duracion > MAX_DURATION_SEC) {
+                    await sock.sendPresenceUpdate('paused', chatId);
+                    await safelyResponse(
+                        sock,
+                        msg,
+                        `El audio dura *${Math.round(duracion)}s* y el límite es de *${MAX_DURATION_SEC}s* (${MAX_DURATION_SEC / 60} min).`,
+                        true
+                    );
+                    return;
                 }
-            );
+
+                await execFileAsync(
+                    'yt-dlp',
+                    [
+                        '--no-playlist',
+                        '--socket-timeout',
+                        '15',
+                        '-f',
+                        'bestaudio/best',
+                        '-x',
+                        '--audio-format',
+                        'mp3',
+                        '--audio-quality',
+                        '128K',
+                        '-o',
+                        plantillaSalida,
+                        url
+                    ],
+                    { timeout: 120_000, maxBuffer: 10 * 1024 * 1024 }
+                );
+
+                const archivos = await fs.readdir(TEMP_DIR);
+                const archivoDescargado = archivos.find((f) => f.startsWith(`${idArchivo}.`));
+
+                if (!archivoDescargado) {
+                    await sock.sendPresenceUpdate('paused', chatId);
+                    await safelyResponse(
+                        sock,
+                        msg,
+                        'No se pudo generar el archivo MP3. Verifica que `ffmpeg` esté instalado en Termux.',
+                        true
+                    );
+                    return;
+                }
+
+                const rutaFinal = path.join(TEMP_DIR, archivoDescargado);
+                const stat = await fs.stat(rutaFinal);
+
+                if (stat.size > MAX_SIZE_BYTES) {
+                    await fs.unlink(rutaFinal).catch(() => {});
+                    await sock.sendPresenceUpdate('paused', chatId);
+                    await safelyResponse(
+                        sock,
+                        msg,
+                        `El MP3 pesa *${(stat.size / (1024 * 1024)).toFixed(1)} MB* y supera el límite de *${MAX_SIZE_MB} MB*.`,
+                        true
+                    );
+                    return;
+                }
+
+                const titulo = (tituloRaw && tituloRaw !== 'NA' ? tituloRaw : 'Audio de YouTube').slice(0, 120);
+                const nombreArchivo = `${sanitizarNombreArchivo(titulo)}.mp3`;
+
+                await sock.sendPresenceUpdate('paused', chatId);
+                await sock.sendMessage(
+                    chatId,
+                    {
+                        audio: { url: rutaFinal },
+                        mimetype: 'audio/mpeg',
+                        ptt: false,
+                        fileName: nombreArchivo
+                    },
+                    {
+                        quoted: msg,
+                        mediaUploadTimeoutMs: 120_000
+                    }
+                );
+            });
         } catch (error) {
+            await sock.sendPresenceUpdate('paused', chatId).catch(() => {});
+            if (error instanceof ColaDescargasLlenaError) {
+                await safelyResponse(
+                    sock,
+                    msg,
+                    'Hay varias descargas en curso ahora mismo. Intenta de nuevo en unos segundos.',
+                    true
+                );
+                return;
+            }
             console.error('Error en comando ytmp3:', error?.stderr || error);
-            await sock.sendPresenceUpdate('paused', chatId);
             await safelyResponse(
                 sock,
                 msg,

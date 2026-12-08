@@ -5,11 +5,12 @@ import path from 'node:path';
 import os from 'node:os';
 import { safelyResponse } from '#core/response.js';
 import { asegurarVideoCompatibleWhatsApp } from '#core/videoNormalize.js';
+import { ejecutarEnColaDescarga, ColaDescargasLlenaError } from '#core/downloadQueue.js';
 
 const execFileAsync = promisify(execFile);
 
-const MAX_DURATION_SEC = 180; // 3 minutos
-const MAX_SIZE_BYTES = 35 * 1024 * 1024; // ~35 MB
+const MAX_DURATION_SEC = 120; // 2 minutos
+const MAX_SIZE_BYTES = 25 * 1024 * 1024; // ~25 MB
 const MAX_SIZE_MB = Math.floor(MAX_SIZE_BYTES / (1024 * 1024));
 const TEMP_DIR = path.join(os.tmpdir(), 'neeko-ytdlp');
 
@@ -74,110 +75,119 @@ export const tiktokCmd = {
             return;
         }
 
-        await fs.mkdir(TEMP_DIR, { recursive: true });
         const idArchivo = `tt_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
         const plantillaSalida = path.join(TEMP_DIR, `${idArchivo}.%(ext)s`);
         let urlObjetivo = urlInicial;
 
         try {
-            await sock.readMessages([msg.key]);
-            await sock.sendPresenceUpdate('composing', chatId);
+            await ejecutarEnColaDescarga(async () => {
+                await fs.mkdir(TEMP_DIR, { recursive: true });
+                await sock.readMessages([msg.key]);
+                await sock.sendPresenceUpdate('composing', chatId);
 
-            urlObjetivo = await resolverUrlFinal(urlInicial);
+                urlObjetivo = await resolverUrlFinal(urlInicial);
 
-            if (esCarruselFotoTiktok(urlObjetivo)) {
-                await sock.sendPresenceUpdate('paused', chatId);
-                await safelyResponse(
-                    sock,
-                    msg,
-                    'Solo videos, eso es un carrusel de fotos.',
-                    true
-                );
-                return;
-            }
-
-            const { stdout } = await execFileAsync(
-                'yt-dlp',
-                [
-                    '--no-playlist',
-                    '--no-warnings',
-                    '--no-simulate',
-                    '--socket-timeout',
-                    '15',
-                    '--max-filesize',
-                    `${MAX_SIZE_MB}m`,
-                    '--match-filter',
-                    `duration <= ${MAX_DURATION_SEC}`,
-                    '--print',
-                    '%(duration)s\t%(title)s',
-                    '-f',
-                    'bestvideo[height<=720][vcodec^=avc]+bestaudio[acodec^=mp4a]/best[height<=720][vcodec^=avc][acodec^=mp4a]/bestvideo[ext=mp4][height<=720]+bestaudio[ext=m4a]/best[ext=mp4]/best',
-                    '--merge-output-format',
-                    'mp4',
-                    '-o',
-                    plantillaSalida,
-                    urlObjetivo
-                ],
-                { timeout: 90_000, maxBuffer: 10 * 1024 * 1024 }
-            );
-
-            const archivos = await fs.readdir(TEMP_DIR);
-            const archivoDescargado = archivos.find((f) => f.startsWith(`${idArchivo}.`));
-
-            if (!archivoDescargado) {
-                await sock.sendPresenceUpdate('paused', chatId);
-                await safelyResponse(
-                    sock,
-                    msg,
-                    `No se descargó el video. Puede superar el límite de *${MAX_DURATION_SEC}s* o *${MAX_SIZE_MB} MB*.`,
-                    true
-                );
-                return;
-            }
-
-            const rutaBruta = path.join(TEMP_DIR, archivoDescargado);
-            const rutaFinal = path.join(TEMP_DIR, `${idArchivo}_wa.mp4`);
-
-            await asegurarVideoCompatibleWhatsApp(rutaBruta, rutaFinal);
-            await fs.unlink(rutaBruta).catch(() => {});
-
-            const stat = await fs.stat(rutaFinal);
-            if (stat.size > MAX_SIZE_BYTES) {
-                await fs.unlink(rutaFinal).catch(() => {});
-                await sock.sendPresenceUpdate('paused', chatId);
-                await safelyResponse(
-                    sock,
-                    msg,
-                    `El archivo pesa *${(stat.size / (1024 * 1024)).toFixed(1)} MB* y supera el límite.`,
-                    true
-                );
-                return;
-            }
-
-            const lineaInfo = (stdout || '').trim().split('\n').pop() || '';
-            const [, tituloRaw = ''] = lineaInfo.split('\t');
-            const titulo = (tituloRaw && tituloRaw !== 'NA' ? tituloRaw : 'Video').slice(0, 120);
-
-            const bufferVideo = await fs.readFile(rutaFinal);
-            await fs.unlink(rutaFinal).catch(() => {});
-
-            await sock.sendPresenceUpdate('paused', chatId);
-            await sock.sendMessage(
-                chatId,
-                {
-                    video: bufferVideo,
-                    mimetype: 'video/mp4',
-                    caption: titulo
-                },
-                {
-                    quoted: msg,
-                    mediaUploadTimeoutMs: 180_000
+                if (esCarruselFotoTiktok(urlObjetivo)) {
+                    await sock.sendPresenceUpdate('paused', chatId);
+                    await safelyResponse(
+                        sock,
+                        msg,
+                        'Solo videos, eso es un carrusel de fotos.',
+                        true
+                    );
+                    return;
                 }
-            );
-        } catch (error) {
-            const stderrTexto = String(error?.stderr || '');
-            await sock.sendPresenceUpdate('paused', chatId);
 
+                const { stdout } = await execFileAsync(
+                    'yt-dlp',
+                    [
+                        '--no-playlist',
+                        '--no-warnings',
+                        '--no-simulate',
+                        '--socket-timeout',
+                        '15',
+                        '--max-filesize',
+                        `${MAX_SIZE_MB}m`,
+                        '--match-filter',
+                        `duration <= ${MAX_DURATION_SEC}`,
+                        '--print',
+                        '%(duration)s\t%(title)s',
+                        '-f',
+                        'bestvideo[height<=720][vcodec^=avc]+bestaudio[acodec^=mp4a]/best[height<=720][vcodec^=avc][acodec^=mp4a]/bestvideo[ext=mp4][height<=720]+bestaudio[ext=m4a]/best[ext=mp4]/best',
+                        '--merge-output-format',
+                        'mp4',
+                        '-o',
+                        plantillaSalida,
+                        urlObjetivo
+                    ],
+                    { timeout: 90_000, maxBuffer: 10 * 1024 * 1024 }
+                );
+
+                const archivos = await fs.readdir(TEMP_DIR);
+                const archivoDescargado = archivos.find((f) => f.startsWith(`${idArchivo}.`));
+
+                if (!archivoDescargado) {
+                    await sock.sendPresenceUpdate('paused', chatId);
+                    await safelyResponse(
+                        sock,
+                        msg,
+                        `No se descargó el video. Puede superar el límite de *${MAX_DURATION_SEC}s* o *${MAX_SIZE_MB} MB*.`,
+                        true
+                    );
+                    return;
+                }
+
+                const rutaBruta = path.join(TEMP_DIR, archivoDescargado);
+                const rutaFinal = path.join(TEMP_DIR, `${idArchivo}_wa.mp4`);
+
+                await asegurarVideoCompatibleWhatsApp(rutaBruta, rutaFinal);
+                await fs.unlink(rutaBruta).catch(() => {});
+
+                const stat = await fs.stat(rutaFinal);
+                if (stat.size > MAX_SIZE_BYTES) {
+                    await fs.unlink(rutaFinal).catch(() => {});
+                    await sock.sendPresenceUpdate('paused', chatId);
+                    await safelyResponse(
+                        sock,
+                        msg,
+                        `El archivo pesa *${(stat.size / (1024 * 1024)).toFixed(1)} MB* y supera el límite.`,
+                        true
+                    );
+                    return;
+                }
+
+                const lineaInfo = (stdout || '').trim().split('\n').pop() || '';
+                const [, tituloRaw = ''] = lineaInfo.split('\t');
+                const titulo = (tituloRaw && tituloRaw !== 'NA' ? tituloRaw : 'Video').slice(0, 120);
+
+                await sock.sendPresenceUpdate('paused', chatId);
+                await sock.sendMessage(
+                    chatId,
+                    {
+                        video: { url: rutaFinal },
+                        mimetype: 'video/mp4',
+                        caption: titulo
+                    },
+                    {
+                        quoted: msg,
+                        mediaUploadTimeoutMs: 180_000
+                    }
+                );
+            });
+        } catch (error) {
+            await sock.sendPresenceUpdate('paused', chatId).catch(() => {});
+
+            if (error instanceof ColaDescargasLlenaError) {
+                await safelyResponse(
+                    sock,
+                    msg,
+                    'Hay varias descargas en curso ahora mismo. Intenta de nuevo en unos segundos.',
+                    true
+                );
+                return;
+            }
+
+            const stderrTexto = String(error?.stderr || '');
             if (esCarruselFotoTiktok(urlObjetivo) || esCarruselFotoTiktok(stderrTexto)) {
                 await safelyResponse(
                     sock,

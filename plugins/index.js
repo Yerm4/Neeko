@@ -104,11 +104,7 @@ export async function processCmd(ctx) {
     ctx.senderAlt = senderAlt;
     ctx.senderIdentities = senderIdentities;
 
-    if (
-        isGroup &&
-        !msg.key?.fromMe &&
-        isUserMuted(chatId, senderIdentities.pn || senderId, senderIdentities.lid || senderAlt)
-    ) {
+    if (isGroup && !msg.key?.fromMe && isUserMuted(chatId, senderIdentities.pn || senderId, senderIdentities.lid || senderAlt)) {
         return;
     }
 
