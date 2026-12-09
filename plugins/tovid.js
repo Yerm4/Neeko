@@ -13,15 +13,18 @@ import {
 } from '#core/response.js';
 import { getContextInfo, extraerContenidoMensaje } from '#core/helpers.js';
 import { esWebpAnimado } from '#core/stickerExif.js';
-import { obtenerAudioStickerPorBuffer } from '#core/database.js';
+import { resolverAudioParaSticker } from '#core/soundSticker.js';
 
 const execFileAsync = promisify(execFile);
+const MAX_TOVID_AUDIO_SEC = 30;
 
 function extraerStickerMessage(mensajeObj) {
     const contenido = extraerContenidoMensaje(mensajeObj);
     return (
         contenido.stickerMessage ||
         contenido.lottieStickerMessage?.message?.stickerMessage ||
+        contenido.associatedChildMessage?.message?.stickerMessage ||
+        contenido.groupStatusMessageV2?.message?.stickerMessage ||
         null
     );
 }
@@ -33,6 +36,28 @@ function esContenedorWebp(buf) {
         buf.toString('ascii', 0, 4) === 'RIFF' &&
         buf.toString('ascii', 8, 12) === 'WEBP'
     );
+}
+
+async function obtenerDuracionAudioArchivo(audioPath, fallbackSeg = 5) {
+    try {
+        const { stdout } = await execFileAsync(
+            'ffprobe',
+            [
+                '-v', 'error',
+                '-show_entries', 'format=duration',
+                '-of', 'default=noprint_wrappers=1:nokey=1',
+                audioPath
+            ],
+            { timeout: 8_000 }
+        );
+        const dur = Number.parseFloat(stdout.trim());
+        if (Number.isFinite(dur) && dur > 0.2) {
+            return Math.min(MAX_TOVID_AUDIO_SEC, Number(dur.toFixed(2)));
+        }
+    } catch {
+        // Usar fallback
+    }
+    return Math.min(MAX_TOVID_AUDIO_SEC, Math.max(1, Number(fallbackSeg) || 5));
 }
 
 function analizarFramesWebp(webpBuffer) {
@@ -162,18 +187,18 @@ export const toVidCmd = {
             );
             const isFromMe = Boolean(quotedParticipant && selfIds.has(quotedParticipant));
 
-            const msgParaDescargar = {
-                key: {
-                    remoteJid: chatId,
-                    fromMe: isFromMe,
-                    id: ctxInfo.stanzaId,
-                    participant: ctxInfo.participant
-                },
-                message: { ...mensajeCitado, stickerMessage: stickerCitado }
+            const quotedKey = {
+                remoteJid: chatId,
+                fromMe: isFromMe,
+                id: ctxInfo.stanzaId,
+                participant: ctxInfo.participant
             };
 
             const webpBuffer = await downloadMediaMessage(
-                msgParaDescargar,
+                {
+                    key: quotedKey,
+                    message: { ...mensajeCitado, stickerMessage: stickerCitado }
+                },
                 'buffer',
                 {},
                 {
@@ -193,7 +218,23 @@ export const toVidCmd = {
                 return;
             }
 
-            if (!esWebpAnimado(webpBuffer) && !stickerCitado.isAnimated) {
+            const audioResuelto = await resolverAudioParaSticker(sock, {
+                quotedKey,
+                stanzaId: ctxInfo.stanzaId,
+                stickerCitado,
+                webpBuffer
+            });
+
+            const esAnimado = esWebpAnimado(webpBuffer) || Boolean(stickerCitado.isAnimated);
+
+            console.log('[ToVid Debug] Iniciando conversión:', {
+                esAnimado,
+                conAudio: Boolean(audioResuelto?.audioBuffer),
+                origenAudio: audioResuelto?.source || null,
+                audioBytes: audioResuelto?.audioBuffer?.length || 0
+            });
+
+            if (!esAnimado && !audioResuelto?.audioBuffer) {
                 await actualizarPresenciaSegura(sock, chatId, 'paused');
                 await safelyResponse(
                     sock,
@@ -204,7 +245,70 @@ export const toVidCmd = {
                 return;
             }
 
-            const audioPrevio = obtenerAudioStickerPorBuffer(webpBuffer);
+            let audioPath = null;
+            let duracionAudioSeg = 0;
+
+            if (audioResuelto?.audioBuffer) {
+                audioPath = path.join(tempDir, 'audio.ogg');
+                await fs.writeFile(audioPath, audioResuelto.audioBuffer);
+                duracionAudioSeg = await obtenerDuracionAudioArchivo(
+                    audioPath,
+                    audioResuelto.audioDuration || 5
+                );
+            }
+
+            // Caso 1: Sticker estático con pista de audio
+            if (!esAnimado && audioPath) {
+                const staticWebpPath = path.join(tempDir, 'static.webp');
+                const staticPngPath = path.join(tempDir, 'static.png');
+                await fs.writeFile(staticWebpPath, webpBuffer);
+
+                await execFileAsync(
+                    'ffmpeg',
+                    ['-y', '-i', staticWebpPath, '-frames:v', '1', staticPngPath],
+                    { timeout: 15_000 }
+                );
+
+                await execFileAsync(
+                    'ffmpeg',
+                    [
+                        '-y',
+                        '-loop', '1',
+                        '-t', String(duracionAudioSeg),
+                        '-i', staticPngPath,
+                        '-i', audioPath,
+                        '-vf', 'format=rgba,split[fg][bg];[bg]drawbox=c=white@1.0:t=fill:replace=1[white];[white][fg]overlay=format=rgb,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p',
+                        '-c:v', 'libx264',
+                        '-preset', 'veryfast',
+                        '-crf', '23',
+                        '-pix_fmt', 'yuv420p',
+                        '-c:a', 'aac',
+                        '-b:a', '128k',
+                        '-ac', '2',
+                        '-ar', '44100',
+                        '-shortest',
+                        '-movflags', '+faststart',
+                        mp4Path
+                    ],
+                    { timeout: 45_000, maxBuffer: 15 * 1024 * 1024 }
+                );
+
+                const videoBuffer = await fs.readFile(mp4Path);
+                await actualizarPresenciaSegura(sock, chatId, 'paused');
+
+                await sock.sendMessage(
+                    chatId,
+                    {
+                        video: videoBuffer,
+                        mimetype: 'video/mp4',
+                        gifPlayback: false
+                    },
+                    { quoted: msg }
+                );
+                return;
+            }
+
+            // Caso 2: Sticker animado (con o sin audio)
             const meta = analizarFramesWebp(webpBuffer);
 
             const img = new WebP.Image();
@@ -237,13 +341,25 @@ export const toVidCmd = {
                 ? await compositarFramesDelta(tempDir, frameFiles, meta)
                 : frameFiles;
 
+            const duracionCicloMs = rutasFinales.reduce(
+                (acc, _, idx) => acc + (meta.frames[idx]?.delayMs ?? 80),
+                0
+            );
+            const duracionCicloSeg = Math.max(0.2, duracionCicloMs / 1000);
+            const repeticiones =
+                audioPath && duracionAudioSeg > duracionCicloSeg
+                    ? Math.min(40, Math.ceil(duracionAudioSeg / duracionCicloSeg))
+                    : 1;
+
             const lineasConcat = ['ffconcat version 1.0'];
-            for (let i = 0; i < rutasFinales.length; i++) {
-                const delayMs = meta.frames[i]?.delayMs ?? 80;
-                const duracionSeg = (delayMs / 1000).toFixed(3);
-                const rutaEscapada = rutasFinales[i].replace(/'/g, "'\\''");
-                lineasConcat.push(`file '${rutaEscapada}'`);
-                lineasConcat.push(`duration ${duracionSeg}`);
+            for (let rep = 0; rep < repeticiones; rep++) {
+                for (let i = 0; i < rutasFinales.length; i++) {
+                    const delayMs = meta.frames[i]?.delayMs ?? 80;
+                    const duracionSeg = (delayMs / 1000).toFixed(3);
+                    const rutaEscapada = rutasFinales[i].replace(/'/g, "'\\''");
+                    lineasConcat.push(`file '${rutaEscapada}'`);
+                    lineasConcat.push(`duration ${duracionSeg}`);
+                }
             }
             const ultimaRuta = rutasFinales[rutasFinales.length - 1].replace(/'/g, "'\\''");
             lineasConcat.push(`file '${ultimaRuta}'`);
@@ -257,9 +373,7 @@ export const toVidCmd = {
                 '-i', concatPath
             ];
 
-            if (audioPrevio?.audioBuffer) {
-                const audioPath = path.join(tempDir, 'audio.ogg');
-                await fs.writeFile(audioPath, audioPrevio.audioBuffer);
+            if (audioPath) {
                 ffmpegArgs.push('-i', audioPath);
             }
 
@@ -277,7 +391,7 @@ export const toVidCmd = {
                 '-movflags', '+faststart'
             );
 
-            if (audioPrevio?.audioBuffer) {
+            if (audioPath) {
                 ffmpegArgs.push('-c:a', 'aac', '-b:a', '128k', '-ac', '2', '-ar', '44100', '-shortest');
             } else {
                 ffmpegArgs.push('-an');
@@ -298,7 +412,7 @@ export const toVidCmd = {
                 {
                     video: videoBuffer,
                     mimetype: 'video/mp4',
-                    gifPlayback: !audioPrevio?.audioBuffer
+                    gifPlayback: !audioPath
                 },
                 { quoted: msg }
             );

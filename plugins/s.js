@@ -80,7 +80,7 @@ function convertirStickerWorker(bufferMedia, esVideo = false, metadata = {}) {
 export const stickerCmd = {
     name: 'sticker',
     triggers: ['!sticker', '!s'],
-    cooldown: 5 * 1000,
+    cooldown: 3 * 1000,
     onlyAuthorized: false,
     onlyGroup: false,
 

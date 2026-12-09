@@ -5,7 +5,10 @@ import { DatabaseSync } from 'node:sqlite';
 
 const DATA_DIR = path.resolve('data');
 const STICKERS_DIR = path.join(DATA_DIR, 'stickers');
+const AUDIO_CACHE_DIR = path.join(DATA_DIR, 'audio_cache');
 const DB_PATH = path.join(DATA_DIR, 'neeko.db');
+
+const MAX_AUDIO_LINKS = 1500;
 
 let botDb = null;
 
@@ -13,6 +16,7 @@ export function getBotDb() {
     if (!botDb) {
         fs.mkdirSync(DATA_DIR, { recursive: true });
         fs.mkdirSync(STICKERS_DIR, { recursive: true });
+        fs.mkdirSync(AUDIO_CACHE_DIR, { recursive: true });
         botDb = new DatabaseSync(DB_PATH);
 
         botDb.exec(`
@@ -28,7 +32,8 @@ export function getBotDb() {
                 welcome_text TEXT,
                 goodbye_text TEXT,
                 kick_text TEXT,
-                rs_enabled INTEGER NOT NULL DEFAULT 1
+                rs_enabled INTEGER NOT NULL DEFAULT 1,
+                nsfw_enabled INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS stickers (
@@ -47,11 +52,19 @@ export function getBotDb() {
                 audio_json TEXT NOT NULL,
                 updated_at INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS sticker_audio_links (
+                webp_hash TEXT PRIMARY KEY,
+                audio_filename TEXT NOT NULL,
+                audio_duration REAL,
+                updated_at INTEGER NOT NULL
+            );
         `);
 
         const migraciones = [
             'ALTER TABLE group_settings ADD COLUMN kick_text TEXT;',
             'ALTER TABLE group_settings ADD COLUMN rs_enabled INTEGER NOT NULL DEFAULT 1;',
+            'ALTER TABLE group_settings ADD COLUMN nsfw_enabled INTEGER NOT NULL DEFAULT 0;',
             'ALTER TABLE stickers ADD COLUMN has_audio INTEGER NOT NULL DEFAULT 0;',
             'ALTER TABLE stickers ADD COLUMN audio_duration REAL;'
         ];
@@ -78,6 +91,32 @@ export function closeBotDb() {
         }
         botDb = null;
     }
+}
+
+export function isGroupNsfwEnabled(chatId) {
+    if (!chatId) return false;
+    if (!chatId.endsWith('@g.us')) return true;
+
+    const db = getBotDb();
+    const row = db
+        .prepare('SELECT nsfw_enabled FROM group_settings WHERE chat_id = :chatId')
+        .get({ chatId });
+
+    return Boolean(row?.nsfw_enabled);
+}
+
+export function setGroupNsfwEnabled(chatId, enabled) {
+    if (!chatId) return false;
+    const db = getBotDb();
+    const val = enabled ? 1 : 0;
+
+    db.prepare(`
+        INSERT INTO group_settings (chat_id, nsfw_enabled)
+        VALUES (:chatId, :val)
+        ON CONFLICT(chat_id) DO UPDATE SET nsfw_enabled = excluded.nsfw_enabled
+    `).run({ chatId, val });
+
+    return Boolean(val);
 }
 
 function serializarAudioMessage(audioMsg) {
@@ -190,6 +229,80 @@ export function obtenerReferenciaAudioSticker(keys) {
     return null;
 }
 
+function limpiarHuerfanosAudioCache(db) {
+    try {
+        const activos = new Set(
+            db
+                .prepare('SELECT DISTINCT audio_filename FROM sticker_audio_links')
+                .all()
+                .map((r) => r.audio_filename)
+        );
+        const archivos = fs.readdirSync(AUDIO_CACHE_DIR);
+        for (const archivo of archivos) {
+            if (!activos.has(archivo)) {
+                fs.unlinkSync(path.join(AUDIO_CACHE_DIR, archivo));
+            }
+        }
+    } catch {
+        // Ignorar errores de limpieza secundaria
+    }
+}
+
+export function vincularAudioAWebp(webpBuffer, audioBuffer, audioDuration = null) {
+    if (!Buffer.isBuffer(webpBuffer) || webpBuffer.length === 0) return null;
+    if (!Buffer.isBuffer(audioBuffer) || audioBuffer.length === 0) return null;
+
+    try {
+        const db = getBotDb();
+        const webpHash = crypto.createHash('sha256').update(webpBuffer).digest('hex');
+        const audioHash = crypto.createHash('sha256').update(audioBuffer).digest('hex');
+        const audioFilename = `${audioHash}.ogg`;
+        const audioPath = path.join(AUDIO_CACHE_DIR, audioFilename);
+
+        if (!fs.existsSync(audioPath)) {
+            fs.writeFileSync(audioPath, audioBuffer);
+        }
+
+        const duracionValida =
+            Number.isFinite(audioDuration) && audioDuration > 0
+                ? Number(audioDuration)
+                : null;
+        const now = Math.floor(Date.now() / 1000);
+
+        db.prepare(`
+            INSERT INTO sticker_audio_links (webp_hash, audio_filename, audio_duration, updated_at)
+            VALUES (:webpHash, :audioFilename, :audioDuration, :updatedAt)
+            ON CONFLICT(webp_hash) DO UPDATE SET
+                audio_filename = excluded.audio_filename,
+                audio_duration = COALESCE(excluded.audio_duration, sticker_audio_links.audio_duration),
+                updated_at = excluded.updated_at
+        `).run({
+            webpHash,
+            audioFilename,
+            audioDuration: duracionValida,
+            updatedAt: now
+        });
+
+        const purged = db.exec(`
+            DELETE FROM sticker_audio_links
+            WHERE webp_hash NOT IN (
+                SELECT webp_hash FROM sticker_audio_links
+                ORDER BY updated_at DESC
+                LIMIT ${MAX_AUDIO_LINKS}
+            );
+        `);
+
+        if (purged) {
+            limpiarHuerfanosAudioCache(db);
+        }
+
+        return webpHash;
+    } catch (err) {
+        console.warn('[SoundSticker DB] Error vinculando audio a WebP:', err.message);
+        return null;
+    }
+}
+
 let cacheConteo = { valor: null, expira: 0 };
 
 export function obtenerAudioStickerPorBuffer(webpBuffer) {
@@ -197,23 +310,56 @@ export function obtenerAudioStickerPorBuffer(webpBuffer) {
 
     const db = getBotDb();
     const hash = crypto.createHash('sha256').update(webpBuffer).digest('hex');
+
     const row = db
         .prepare('SELECT has_audio, audio_duration FROM stickers WHERE hash = :hash')
         .get({ hash });
 
-    if (!row?.has_audio) return null;
-
-    const audioPath = path.join(STICKERS_DIR, `${hash}.ogg`);
-    try {
-        const audioBuffer = fs.readFileSync(audioPath);
-        if (!audioBuffer.length) return null;
-        return {
-            audioBuffer,
-            audioDuration: row.audio_duration || null
-        };
-    } catch {
-        return null;
+    if (row?.has_audio) {
+        const audioPath = path.join(STICKERS_DIR, `${hash}.ogg`);
+        try {
+            const audioBuffer = fs.readFileSync(audioPath);
+            if (audioBuffer.length > 0) {
+                return {
+                    audioBuffer,
+                    audioDuration: row.audio_duration || null,
+                    origin: 'stickers_table',
+                    webpHash: hash
+                };
+            }
+        } catch {
+            // Probar siguiente fuente
+        }
     }
+
+    const linkRow = db
+        .prepare('SELECT audio_filename, audio_duration FROM sticker_audio_links WHERE webp_hash = :hash')
+        .get({ hash });
+
+    if (linkRow?.audio_filename) {
+        const cachePath = path.join(AUDIO_CACHE_DIR, linkRow.audio_filename);
+        try {
+            const audioBuffer = fs.readFileSync(cachePath);
+            if (audioBuffer.length > 0) {
+                db.prepare('UPDATE sticker_audio_links SET updated_at = :now WHERE webp_hash = :hash').run({
+                    now: Math.floor(Date.now() / 1000),
+                    hash
+                });
+                return {
+                    audioBuffer,
+                    audioDuration: linkRow.audio_duration || null,
+                    origin: 'audio_links_cache',
+                    webpHash: hash
+                };
+            }
+        } catch (err) {
+            if (err.code === 'ENOENT') {
+                db.prepare('DELETE FROM sticker_audio_links WHERE webp_hash = :hash').run({ hash });
+            }
+        }
+    }
+
+    return null;
 }
 
 export function guardarSticker(

@@ -248,7 +248,7 @@ async function extraerAudioOpus(videoBuffer, duracionSeg) {
 export const saCmd = {
     name: 'sa',
     triggers: ['!sa', '!stickeraudio'],
-    cooldown: 6 * 1000,
+    cooldown: 5 * 1000,
     onlyAuthorized: false,
     onlyGroup: false,
 

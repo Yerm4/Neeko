@@ -20,7 +20,7 @@ export const SETTINGS = {
         "120363402028450233@g.us",
         "120363423995100271@g.us",
         "120363330423060336@g.us",
-       "120363322929313763@g.us"
+        "120363322929313763@g.us"
     ],
     permitirChatsPrivados: true,
     links: {
@@ -38,5 +38,8 @@ export const SETTINGS = {
     },
     cotizave: {
         apiKey: process.env.COTIZAVE_API_KEY?.trim() || null
+    },
+    wallhaven: {
+        apiKey: process.env.WALLHAVEN_API_KEY?.trim() || null
     }
 };

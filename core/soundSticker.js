@@ -1,4 +1,9 @@
+import { spawn } from 'node:child_process';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import {
+    downloadMediaMessage,
     prepareWAMessageMedia,
     generateWAMessageFromContent,
     proto
@@ -6,7 +11,9 @@ import {
 import pino from 'pino';
 import {
     guardarReferenciaAudioSticker,
-    obtenerReferenciaAudioSticker
+    obtenerReferenciaAudioSticker,
+    obtenerAudioStickerPorBuffer,
+    vincularAudioAWebp
 } from '#core/database.js';
 
 const REGISTRATION_TTL_MS = 10 * 60 * 1000;
@@ -128,7 +135,6 @@ function extraerStickerYAudioDesdeMessageWire(msgBytes, depth = 0) {
     for (const f of fields) {
         if (f.wireType !== 2 || !f.bytes?.length) continue;
 
-        // Caso 1: StickerMessage directo en proto.Message (campo 26)
         if (f.fieldNo === 26) {
             const audioBytes = extraerAudioBytesDeStickerWire(f.bytes);
             if (audioBytes) {
@@ -140,7 +146,6 @@ function extraerStickerYAudioDesdeMessageWire(msgBytes, depth = 0) {
             }
         }
 
-        // Caso 2: Envoltorio de Sound Sticker en proto.Message (campo 134 -> campo 1 -> campo 26)
         if (f.fieldNo === 134) {
             const outerFields = scanWireFields(f.bytes);
             for (const ofield of outerFields) {
@@ -160,7 +165,6 @@ function extraerStickerYAudioDesdeMessageWire(msgBytes, depth = 0) {
             }
         }
 
-        // Caso 3: Envoltorios estándar (ephemeral, viewOnce, lottieSticker, associatedChild)
         if (FUTURE_PROOF_MESSAGE_FIELDS.has(f.fieldNo)) {
             const wrapperFields = scanWireFields(f.bytes);
             for (const wf of wrapperFields) {
@@ -214,6 +218,100 @@ function normalizarCamposBinariosAudio(audioMsg) {
         }
     }
     return audioMsg;
+}
+
+export function obtenerDuracionWebpSegundos(webpBuffer, fallbackSeg = 5) {
+    if (!Buffer.isBuffer(webpBuffer) || webpBuffer.length < 12) return fallbackSeg;
+    if (webpBuffer.toString('ascii', 0, 4) !== 'RIFF' || webpBuffer.toString('ascii', 8, 12) !== 'WEBP') {
+        return fallbackSeg;
+    }
+
+    let offset = 12;
+    let totalMs = 0;
+
+    while (offset + 8 <= webpBuffer.length) {
+        const tag = webpBuffer.toString('ascii', offset, offset + 4);
+        const size = webpBuffer.readUInt32LE(offset + 4);
+        if (offset + 8 + size > webpBuffer.length) break;
+
+        if (tag === 'ANMF' && size >= 16) {
+            const start = offset + 8;
+            const frameMs =
+                webpBuffer[start + 12] |
+                (webpBuffer[start + 13] << 8) |
+                (webpBuffer[start + 14] << 16);
+            totalMs += frameMs;
+        }
+
+        offset += 8 + size + (size & 1);
+    }
+
+    if (totalMs <= 0) return fallbackSeg;
+    return Math.min(30, Math.max(1, Number((totalMs / 1000).toFixed(2))));
+}
+
+export async function asegurarAudioOggOpus(rawAudioBuffer, maxDuracionSeg = 30) {
+    if (!Buffer.isBuffer(rawAudioBuffer) || rawAudioBuffer.length < 16) return null;
+
+    if (rawAudioBuffer.subarray(0, 4).toString('ascii') === 'OggS') {
+        return rawAudioBuffer;
+    }
+
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'neeko-sound-audio-'));
+    const inputPath = path.join(tempDir, 'in.bin');
+    const outputPath = path.join(tempDir, 'out.ogg');
+    const maxDur = Math.min(30, Math.max(1, Number(maxDuracionSeg) || 10));
+
+    try {
+        await fs.writeFile(inputPath, rawAudioBuffer);
+
+        await new Promise((resolve, reject) => {
+            const proc = spawn(
+                'ffmpeg',
+                [
+                    '-y',
+                    '-i', inputPath,
+                    '-t', String(maxDur),
+                    '-vn',
+                    '-c:a', 'libopus',
+                    '-ac', '1',
+                    '-ar', '48000',
+                    '-b:a', '48k',
+                    '-vbr', 'off',
+                    '-frame_duration', '20',
+                    '-application', 'audio',
+                    outputPath
+                ],
+                { stdio: ['ignore', 'ignore', 'pipe'] }
+            );
+
+            let stderr = '';
+            proc.stderr.on('data', (chunk) => {
+                stderr = (stderr + chunk.toString()).slice(-1000);
+            });
+
+            const timer = setTimeout(() => proc.kill('SIGKILL'), 20_000);
+            proc.on('error', (err) => {
+                clearTimeout(timer);
+                reject(err);
+            });
+            proc.on('close', (code) => {
+                clearTimeout(timer);
+                if (code === 0) resolve();
+                else reject(new Error(`ffmpeg código ${code}: ${stderr.trim()}`));
+            });
+        });
+
+        const oggBuffer = await fs.readFile(outputPath);
+        return oggBuffer.length > 64 && oggBuffer.subarray(0, 4).toString('ascii') === 'OggS'
+            ? oggBuffer
+            : null;
+    } catch (err) {
+        console.warn('[SoundSticker Debug] Error convirtiendo audio a OGG/Opus:', err.message);
+        return null;
+    } finally {
+        await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+    }
 }
 
 function pruneRegistry(now = Date.now()) {
@@ -315,6 +413,105 @@ export function obtenerAudioDeSoundStickerEntrante(stanzaId, stickerMsg) {
     });
 
     return null;
+}
+
+/**
+ * Resolución unificada (Opción B) para !s, !sa y !tovid:
+ * 1) Busca el .ogg en disco por el SHA-256 del .webp desencriptado (no expira nunca).
+ * 2) Si no está en disco, consulta sound_sticker_refs (RAM/SQLite), descarga el audio de WA,
+ *    lo normaliza a OGG/Opus y lo vincula al SHA-256 del .webp para futuros usos.
+ */
+export async function resolverAudioParaSticker(
+    sock,
+    { quotedKey, stanzaId, stickerCitado, webpBuffer, extraWebpBuffers = [] } = {}
+) {
+    const candidatosWebp = [webpBuffer, ...(extraWebpBuffers || [])].filter(
+        (b) => Buffer.isBuffer(b) && b.length > 0
+    );
+
+    // 1. Buscar primero en disco por huella SHA-256 del .webp desencriptado
+    for (const buf of candidatosWebp) {
+        const previo = obtenerAudioStickerPorBuffer(buf);
+        if (previo?.audioBuffer) {
+            console.log('[SoundSticker Debug] Audio recuperado desde disco por hash WebP:', {
+                origin: previo.origin,
+                webpHash: previo.webpHash,
+                bytes: previo.audioBuffer.length,
+                duration: previo.audioDuration || null
+            });
+            return {
+                audioBuffer: previo.audioBuffer,
+                audioDuration: previo.audioDuration || null,
+                source: 'disk_hash'
+            };
+        }
+    }
+
+    // 2. Buscar referencia de audio (RAM -> SQLite sound_sticker_refs) y descargar bajo demanda
+    const audioMessage = obtenerAudioDeSoundStickerEntrante(stanzaId, stickerCitado);
+    if (!audioMessage) {
+        return null;
+    }
+
+    try {
+        const downloadedAudio = await downloadMediaMessage(
+            {
+                key: quotedKey,
+                message: { audioMessage }
+            },
+            'buffer',
+            {},
+            {
+                logger: pino({ level: 'silent' }),
+                reuploadRequest: sock.updateMediaMessage
+            }
+        );
+
+        console.log('[SoundSticker Debug] Descarga de audio bajo demanda:', {
+            bytes: downloadedAudio?.length || 0,
+            headerHex: Buffer.isBuffer(downloadedAudio)
+                ? downloadedAudio.subarray(0, 8).toString('hex')
+                : null
+        });
+
+        if (!Buffer.isBuffer(downloadedAudio) || downloadedAudio.length === 0) {
+            return null;
+        }
+
+        const duracionDetectada =
+            Number(audioMessage.seconds) > 0
+                ? Number(audioMessage.seconds)
+                : obtenerDuracionWebpSegundos(webpBuffer, 5);
+
+        const audioBuffer = await asegurarAudioOggOpus(
+            downloadedAudio,
+            Math.max(duracionDetectada, 30)
+        );
+
+        if (!audioBuffer) {
+            return null;
+        }
+
+        // Vincular el .ogg descargado con todas las variantes del .webp desencriptado
+        for (const buf of candidatosWebp) {
+            vincularAudioAWebp(buf, audioBuffer, duracionDetectada);
+        }
+
+        console.log('[SoundSticker Debug] Audio normalizado y vinculado a hash WebP:', {
+            bytesOgg: audioBuffer.length,
+            duracionDetectada,
+            variantesVinculadas: candidatosWebp.length
+        });
+
+        return {
+            audioBuffer,
+            audioDuration: duracionDetectada,
+            source: 'whatsapp_download'
+        };
+    } catch (err) {
+        console.warn('[SoundSticker Debug] Falló descarga de audio bajo demanda:', err.message);
+        return null;
+    }
 }
 
 function lookupAudio(message) {

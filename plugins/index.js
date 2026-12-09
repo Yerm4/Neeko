@@ -41,13 +41,15 @@ import { bcvCmd } from './bcv.js';
 import { pfpCmd } from './pfp.js';
 import { toImgCmd } from './toimg.js';
 import { toVidCmd } from './tovid.js';
+import { gelbooruCmd } from './gelbooru.js';
+import { wallhavenCmd } from './wallhaven.js';
+import { zerochanCmd } from './zerochan.js';
 
 import { randomCmd } from './random.js';
 
 const listCmds = [
     deleteCmd,
     sayCmd,
-    gelbooruCmd,
     stickerCmd,
     cacheCmd,
     infoCmd,
@@ -78,7 +80,10 @@ const listCmds = [
     bcvCmd,
     pfpCmd,
     toImgCmd,
-    toVidCmd
+    toVidCmd,
+    gelbooruCmd,
+    wallhavenCmd,
+    zerochanCmd
 ];
 
 const cmdMap = new Map();

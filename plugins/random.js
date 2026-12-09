@@ -36,3 +36,5 @@ export async function randomCmd(ctx) {
 
     return false;
 }
+
+/* queria hacer una limpieza de estos stickers con audio que no se robaron bien, iba a hacerlo manualmente, creo que es la unica manera, no me fastidia, asi que me preguntaba como copiar la carpeta de stickers a mi pc y asi ir viendo, ya que no creo exista algo para poder ver imagenes desde terminal, y como luego moveria toda la nueva carpeta al vps otra vez, quiza se pueda mas rapido con interserver (el del vps)? */
