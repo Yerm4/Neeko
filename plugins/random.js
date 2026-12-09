@@ -2,9 +2,9 @@ import { safelyResponse } from '#core/response.js';
 import { isSpam } from '#core/cooldown.js';
 
 const RESPUESTAS_SUELTAS = new Map([
-    ['hola', { texto: (ctx) => `*${ctx.botState.botName}*`, citar: false, cooldown: 3 * 1000 }],
-    ['buenas', { texto: (ctx) => `*${ctx.botState.botName}*`, citar: false, cooldown: 3 * 1000 }],
-    ['gato', { texto: () => '🐱 miau', citar: true, cooldown: 5 * 1000 }]
+    ['hola', { texto: (ctx) => `*${ctx.botState.botName}*`, citar: false, cooldown: 30 * 60 * 1000 }],
+    ['buenas', { texto: (ctx) => `*${ctx.botState.botName}*`, citar: false, cooldown: 30 * 60 * 1000 }],
+    ['gato', { texto: () => '🐱 miau', citar: true, cooldown: 10 * 60 * 1000 }]
 ]);
 
 function escapaRegex(str) {
