@@ -100,13 +100,13 @@ export const fbCmd = {
                         '--no-playlist',
                         '--no-warnings',
                         '--socket-timeout',
-                        '15',
+                        '30',
                         ...argsCookies,
                         '--print',
                         '%(duration)s\t%(filesize,filesize_approx)s\t%(title)s',
                         url
                     ],
-                    { timeout: 25_000, maxBuffer: 10 * 1024 * 1024 }
+                    { timeout: 60_000, maxBuffer: 10 * 1024 * 1024 }
                 );
 
                 const lineaMeta = (infoRaw || '').trim().split('\n').pop() || '';

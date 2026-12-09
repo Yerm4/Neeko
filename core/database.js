@@ -41,6 +41,12 @@ export function getBotDb() {
                 created_by TEXT,
                 created_at INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS sound_sticker_refs (
+                lookup_key TEXT PRIMARY KEY,
+                audio_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
         `);
 
         const migraciones = [
@@ -72,6 +78,107 @@ export function closeBotDb() {
         }
         botDb = null;
     }
+}
+
+function serializarAudioMessage(audioMsg) {
+    if (!audioMsg || typeof audioMsg !== 'object') return null;
+
+    const copia = {};
+    for (const [clave, valor] of Object.entries(audioMsg)) {
+        if (valor === undefined || valor === null || typeof valor === 'function') continue;
+
+        if (Buffer.isBuffer(valor)) {
+            copia[clave] = { __b64: valor.toString('base64') };
+        } else if (valor instanceof Uint8Array || Array.isArray(valor)) {
+            copia[clave] = { __b64: Buffer.from(valor).toString('base64') };
+        } else if (typeof valor === 'object' && Object.keys(valor).every((k) => /^\d+$/.test(k))) {
+            const bytes = Object.keys(valor)
+                .sort((a, b) => Number(a) - Number(b))
+                .map((k) => Number(valor[k]));
+            copia[clave] = { __b64: Buffer.from(bytes).toString('base64') };
+        } else if (typeof valor === 'bigint' || typeof valor?.toNumber === 'function') {
+            copia[clave] = Number(valor);
+        } else {
+            copia[clave] = valor;
+        }
+    }
+
+    return JSON.stringify(copia);
+}
+
+function deserializarAudioMessage(jsonStr) {
+    try {
+        const raw = JSON.parse(jsonStr);
+        if (!raw || typeof raw !== 'object') return null;
+
+        for (const [clave, valor] of Object.entries(raw)) {
+            if (valor && typeof valor === 'object' && typeof valor.__b64 === 'string') {
+                raw[clave] = Buffer.from(valor.__b64, 'base64');
+            }
+        }
+        return raw;
+    } catch {
+        return null;
+    }
+}
+
+export function guardarReferenciaAudioSticker(keys, audioMessage) {
+    const validKeys = (keys || []).filter((k) => typeof k === 'string' && k.length > 0);
+    if (!validKeys.length || !audioMessage) return;
+
+    const audioJson = serializarAudioMessage(audioMessage);
+    if (!audioJson) return;
+
+    try {
+        const db = getBotDb();
+        const now = Math.floor(Date.now() / 1000);
+        const stmt = db.prepare(`
+            INSERT INTO sound_sticker_refs (lookup_key, audio_json, updated_at)
+            VALUES (:lookupKey, :audioJson, :updatedAt)
+            ON CONFLICT(lookup_key) DO UPDATE SET
+                audio_json = excluded.audio_json,
+                updated_at = excluded.updated_at
+        `);
+
+        for (const lookupKey of validKeys) {
+            stmt.run({ lookupKey, audioJson, updatedAt: now });
+        }
+
+        db.exec(`
+            DELETE FROM sound_sticker_refs
+            WHERE lookup_key NOT IN (
+                SELECT lookup_key FROM sound_sticker_refs
+                ORDER BY updated_at DESC
+                LIMIT 1000
+            );
+        `);
+    } catch {
+        // No interrumpir flujo si falla caché en disco
+    }
+}
+
+export function obtenerReferenciaAudioSticker(keys) {
+    const validKeys = (keys || []).filter((k) => typeof k === 'string' && k.length > 0);
+    if (!validKeys.length) return null;
+
+    try {
+        const db = getBotDb();
+        const stmt = db.prepare(
+            'SELECT audio_json FROM sound_sticker_refs WHERE lookup_key = :lookupKey'
+        );
+
+        for (const lookupKey of validKeys) {
+            const row = stmt.get({ lookupKey });
+            if (row?.audio_json) {
+                const decoded = deserializarAudioMessage(row.audio_json);
+                if (decoded) return decoded;
+            }
+        }
+    } catch {
+        // Ignorar errores de lectura
+    }
+
+    return null;
 }
 
 let cacheConteo = { valor: null, expira: 0 };

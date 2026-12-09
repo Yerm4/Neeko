@@ -1,3 +1,7 @@
+import { spawn } from 'node:child_process';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { downloadMediaMessage, jidNormalizedUser } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import {
@@ -52,11 +56,71 @@ function obtenerDuracionWebpSegundos(webpBuffer, fallbackSeg = 5) {
     return Math.min(10, Math.max(1, Number((totalMs / 1000).toFixed(2))));
 }
 
+async function asegurarAudioOggOpus(rawAudioBuffer, duracionSeg = 5) {
+    if (!Buffer.isBuffer(rawAudioBuffer) || rawAudioBuffer.length < 16) return null;
+
+    if (rawAudioBuffer.subarray(0, 4).toString('ascii') === 'OggS') {
+        return rawAudioBuffer;
+    }
+
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'neeko-steal-audio-'));
+    const inputPath = path.join(tempDir, 'in.bin');
+    const outputPath = path.join(tempDir, 'out.ogg');
+    const maxDur = Math.min(10, Math.max(1, Number(duracionSeg) || 5));
+
+    try {
+        await fs.writeFile(inputPath, rawAudioBuffer);
+
+        await new Promise((resolve, reject) => {
+            const proc = spawn(
+                'ffmpeg',
+                [
+                    '-y',
+                    '-i', inputPath,
+                    '-t', String(maxDur),
+                    '-vn',
+                    '-c:a', 'libopus',
+                    '-ac', '1',
+                    '-ar', '48000',
+                    '-b:a', '48k',
+                    '-vbr', 'off',
+                    '-frame_duration', '20',
+                    '-application', 'audio',
+                    outputPath
+                ],
+                { stdio: ['ignore', 'ignore', 'pipe'] }
+            );
+
+            const timer = setTimeout(() => proc.kill('SIGKILL'), 20_000);
+            proc.on('error', (err) => {
+                clearTimeout(timer);
+                reject(err);
+            });
+            proc.on('close', (code) => {
+                clearTimeout(timer);
+                if (code === 0) resolve();
+                else reject(new Error(`ffmpeg terminó con código ${code}`));
+            });
+        });
+
+        const oggBuffer = await fs.readFile(outputPath);
+        return oggBuffer.length > 64 && oggBuffer.subarray(0, 4).toString('ascii') === 'OggS'
+            ? oggBuffer
+            : null;
+    } catch {
+        return null;
+    } finally {
+        await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+    }
+}
+
 export function extraerStickerDeMensaje(mensajeObj) {
     const contenido = extraerContenidoMensaje(mensajeObj);
     return (
         contenido.stickerMessage ||
         contenido.lottieStickerMessage?.message?.stickerMessage ||
+        contenido.associatedChildMessage?.message?.stickerMessage ||
+        contenido.groupStatusMessageV2?.message?.stickerMessage ||
         null
     );
 }
@@ -133,21 +197,17 @@ export async function robarSticker(ctx, { ctxInfo, mensajeCitado, stickerCitado 
                 );
 
                 if (Buffer.isBuffer(downloadedAudio) && downloadedAudio.length > 0) {
-                    audioBuffer = downloadedAudio;
-                    audioDuration = Number(audioMessage.seconds) > 0
+                    const duracionDetectada = Number(audioMessage.seconds) > 0
                         ? Number(audioMessage.seconds)
-                        : null;
+                        : obtenerDuracionWebpSegundos(bufferMedia, 5);
+
+                    audioBuffer = await asegurarAudioOggOpus(downloadedAudio, duracionDetectada);
+                    if (audioBuffer) {
+                        audioDuration = duracionDetectada;
+                    }
                 }
             } catch (err) {
                 console.warn('No se pudo descargar la pista de audio del sound sticker citado:', err.message);
-            }
-        }
-
-        if (!audioBuffer) {
-            const audioPrevio = obtenerAudioStickerPorBuffer(bufferMedia);
-            if (audioPrevio?.audioBuffer) {
-                audioBuffer = audioPrevio.audioBuffer;
-                audioDuration = audioPrevio.audioDuration;
             }
         }
 
@@ -161,15 +221,25 @@ export async function robarSticker(ctx, { ctxInfo, mensajeCitado, stickerCitado 
         const packName = DEFAULT_PACK_NAME;
         const authorName = `User: ${rawPushName || fallbackId || 'Usuario'}`;
 
+        const exifData = construirExifWhatsApp(packName, authorName);
+        const bufferReetiquetado = inyectarExifDirecto(bufferMedia, exifData);
+
+        if (!audioBuffer) {
+            const audioPrevio =
+                obtenerAudioStickerPorBuffer(bufferMedia) ||
+                obtenerAudioStickerPorBuffer(bufferReetiquetado);
+            if (audioPrevio?.audioBuffer) {
+                audioBuffer = audioPrevio.audioBuffer;
+                audioDuration = audioPrevio.audioDuration;
+            }
+        }
+
         const esAnimado = Boolean(
             stickerCitado.isAnimated ||
             stickerCitado.isLottie ||
             esWebpAnimado(bufferMedia) ||
             audioBuffer
         );
-
-        const exifData = construirExifWhatsApp(packName, authorName);
-        const bufferReetiquetado = inyectarExifDirecto(bufferMedia, exifData);
 
         if (audioBuffer && !audioDuration) {
             audioDuration = obtenerDuracionWebpSegundos(bufferReetiquetado, 5);
