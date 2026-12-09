@@ -165,7 +165,7 @@ export const fbCmd = {
                     await safelyResponse(
                         sock,
                         msg,
-                        `No se descargó el video de Facebook (puede ser una imagen, superar los *${MAX_SIZE_MB} MB* o requerir publicación pública).`,
+                        `No se descargó el video de Facebook (puede ser una imagen, o tener contennido sensible).`,
                         true
                     );
                     return;

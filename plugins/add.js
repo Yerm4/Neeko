@@ -42,7 +42,7 @@ export const addCmd = {
             await safelyResponse(
                 sock,
                 msg,
-                'Escribe un número válido con código de país.\nEjemplo: *!add +58 412-156 9143* o *!add 04121569143*',
+                'Escribe un número válido con código de país.\nEjemplo: *!add +58 412-123 9143* o *!add 04121239143*',
                 true
             );
             return;

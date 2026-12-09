@@ -51,13 +51,18 @@ function obtenerPuritiesSfw() {
 
 async function consultarWallhaven({ query, categories, purity, apiKey }) {
     const endpoint = new URL('https://wallhaven.cc/api/v1/search');
-    endpoint.search = new URLSearchParams({
-        q: query,
+    const params = {
         categories,
         purity,
         sorting: 'random',
         seed: generarSeed()
-    }).toString();
+    };
+
+    if (query) {
+        params.q = query;
+    }
+
+    endpoint.search = new URLSearchParams(params).toString();
 
     const headers = {
         'User-Agent': 'NeekoBot/1.0'
@@ -97,15 +102,6 @@ export const wallhavenCmd = {
         const subCmd = baseText.toLowerCase();
 
         if (subCmd === 'nsfw' || subCmd === 'sfw' || subCmd === 'estado' || subCmd === 'status') {
-            if (!isGroup) {
-                await safelyResponse(
-                    sock,
-                    msg,
-                    'En chats privados el modo *NSFW* siempre está permitido.',
-                    true
-                );
-                return;
-            }
 
             const autorizado = await isAuthorized(
                 sock,
@@ -126,7 +122,7 @@ export const wallhavenCmd = {
                 await safelyResponse(
                     sock,
                     msg,
-                    `*Filtro de imágenes en este grupo:* ${activo ? 'NSFW permitido' : 'Modo SFW (general + sketchy)'}\nUsa *!wh nsfw* o *!wh sfw* para cambiarlo.`,
+                    `${activo ? 'NSFW permitido' : 'Modo SFW (general + sketchy)'}\nUsa *!wh nsfw* o *!wh sfw* para cambiarlo.`,
                     true
                 );
                 return;
@@ -139,18 +135,8 @@ export const wallhavenCmd = {
                 sock,
                 msg,
                 activarNsfw
-                    ? '*Modo NSFW activado* en este grupo (para *!wh* y *!gb*).'
-                    : '*Modo SFW activado* en este grupo (para *!wh* y *!gb*).',
-                true
-            );
-            return;
-        }
-
-        if (!baseText) {
-            await safelyResponse(
-                sock,
-                msg,
-                'Escribe lo que quieres buscar en Wallhaven.\nEjemplo: *!wh sukuna jjk*\nAdmins: *!wh nsfw* | *!wh sfw*',
+                    ? '*NSFW activado*'
+                    : '*Modo SFW activado*',
                 true
             );
             return;
@@ -158,7 +144,6 @@ export const wallhavenCmd = {
 
         const nsfwPermitido = isGroupNsfwEnabled(chatId);
 
-        // Detectar modificadores opcionales cuando el grupo tiene NSFW habilitado
         let queryLimpia = baseText;
         let purityManual = null;
 
@@ -179,25 +164,14 @@ export const wallhavenCmd = {
                 .trim();
         }
 
-        if (!queryLimpia) {
-            await safelyResponse(
-                sock,
-                msg,
-                'Indica un término de búsqueda junto al filtro. Ejemplo: *!wh sukuna*',
-                true
-            );
-            return;
-        }
-
         try {
             await marcarLeidoSeguro(sock, msg);
             await actualizarPresenciaSegura(sock, chatId, 'composing');
 
             let resultados = [];
-            let purityUsado = '100';
 
             if (nsfwPermitido) {
-                purityUsado = purityManual || (apiKey ? '111' : '110');
+                const purityUsado = purityManual || (apiKey ? '111' : '110');
                 resultados = await consultarWallhaven({
                     query: queryLimpia,
                     categories: '010',
@@ -205,7 +179,6 @@ export const wallhavenCmd = {
                     apiKey
                 });
 
-                // Si no hubo en categoría Anime (010), ampliar a General + Anime (110)
                 if (resultados.length === 0) {
                     resultados = await consultarWallhaven({
                         query: queryLimpia,
@@ -217,7 +190,6 @@ export const wallhavenCmd = {
             } else {
                 const puritiesSfw = obtenerPuritiesSfw();
                 for (const p of puritiesSfw) {
-                    purityUsado = p;
                     resultados = await consultarWallhaven({
                         query: queryLimpia,
                         categories: '010',
@@ -228,7 +200,6 @@ export const wallhavenCmd = {
                 }
 
                 if (resultados.length === 0) {
-                    purityUsado = '100';
                     resultados = await consultarWallhaven({
                         query: queryLimpia,
                         categories: '110',
@@ -243,7 +214,7 @@ export const wallhavenCmd = {
                 await safelyResponse(
                     sock,
                     msg,
-                    `No encontré imágenes en Wallhaven para: *${queryLimpia}*`,
+                    `No encontré imágenes en Wallhaven para: *${queryLimpia || 'aleatorio'}*`,
                     true
                 );
                 return;
@@ -251,7 +222,6 @@ export const wallhavenCmd = {
 
             const elegido = resultados[Math.floor(Math.random() * resultados.length)];
 
-            // Evitar descargas gigantes (>8 MB) usando la vista previa de alta resolución
             const usarOriginal =
                 Boolean(elegido.path) &&
                 (!elegido.file_size || Number(elegido.file_size) <= MAX_DIRECT_IMAGE_BYTES);
@@ -283,7 +253,7 @@ export const wallhavenCmd = {
                 {
                     image: bufferImg,
                     mimetype: mimetypeDetectado,
-                    caption: `🆔 ${elegido.id} | ${etiquetaPureza}\n ${elegido.resolution || 'HD'} | 🔍 ${queryLimpia}`
+                    caption: `🆔 ${elegido.id} | ${etiquetaPureza}\n📐 ${elegido.resolution || 'HD'} | 🔍 ${queryLimpia || 'Aleatorio'}`
                 },
                 { quoted: msg }
             );

@@ -83,7 +83,6 @@ async function resolverEtiquetaUnica(termino, apiKey, userId) {
         return ALIAS_SERIES[limpio];
     }
 
-    // Si ya tiene sintaxis booru explícita, respetarla
     if (/[_:()~*{}-]/.test(limpio)) {
         return limpio;
     }
@@ -115,11 +114,9 @@ async function resolverEtiquetaUnica(termino, apiKey, userId) {
         const tags = Array.isArray(data?.tag) ? data.tag : [];
         if (tags.length === 0) return limpio;
 
-        // Prioridad 1: coincidencia exacta (ej. "frieren")
         const exacta = tags.find((t) => t.name === limpio);
         if (exacta) return exacta.name;
 
-        // Prioridad 2: personaje o variante directa (ej. "ryomen_sukuna" o "sukuna_(jujutsu_kaisen)")
         const personaje = tags.find(
             (t) =>
                 (t.type === 4 || t.type === 3 || t.type === 0) &&
@@ -127,7 +124,6 @@ async function resolverEtiquetaUnica(termino, apiKey, userId) {
         );
         if (personaje) return personaje.name;
 
-        // Prioridad 3: la etiqueta más popular que contenga el término
         return tags[0].name || limpio;
     } catch {
         return limpio;
@@ -153,7 +149,6 @@ async function resolverBusquedaNaturalGelbooru(textoLibre, apiKey, userId) {
         return metaTokens.join(' ');
     }
 
-    // Si hay múltiples palabras sin guiones bajos, probar si juntas forman un personaje/serie (ej. "hutao genshin")
     if (
         palabrasBusqueda.length === 2 &&
         palabrasBusqueda.every((w) => !/[_:()~*{}-]/.test(w))
@@ -225,15 +220,6 @@ export const gelbooruCmd = {
 
         // Subcomandos de control SFW / NSFW
         if (subCmd === 'nsfw' || subCmd === 'sfw' || subCmd === 'estado' || subCmd === 'status') {
-            if (!isGroup) {
-                await safelyResponse(
-                    sock,
-                    msg,
-                    'En chats privados el modo *NSFW* siempre está permitido.',
-                    true
-                );
-                return;
-            }
 
             const autorizado = await isAuthorized(
                 sock,
@@ -254,7 +240,7 @@ export const gelbooruCmd = {
                 await safelyResponse(
                     sock,
                     msg,
-                    `*Filtro de imágenes en este grupo:* ${activo ? 'NSFW permitido' : 'Modo SFW (general + sensitive)'}\nUsa *!gb nsfw* o *!gb sfw* para cambiarlo.`,
+                    `${activo ? 'NSFW permitido' : 'Solo SFW'}\nUsa *!gb nsfw* o *!gb sfw* para cambiarlo.`,
                     true
                 );
                 return;
@@ -267,18 +253,8 @@ export const gelbooruCmd = {
                 sock,
                 msg,
                 activarNsfw
-                    ? '*Modo NSFW activado* en este grupo (para *!gb* y *!wh*). Ahora se permiten búsquedas por rating.'
-                    : '*Modo SFW activado* en este grupo (para *!gb* y *!wh*). Limitado a contenido general y sensitive.',
-                true
-            );
-            return;
-        }
-
-        if (!baseText) {
-            await safelyResponse(
-                sock,
-                msg,
-                'Escribe lo que quieres buscar.\nEjemplo: *!gb sukuna jjk*\nAdmins: *!gb nsfw* | *!gb sfw*',
+                    ? '*NSFW activado*. Ahora se permiten búsquedas por rating (rating:explicit, questionable, general, sensitive).'
+                    : '*Modo SFW activado*. Limitado a contenido general y sensitive.',
                 true
             );
             return;
@@ -293,11 +269,9 @@ export const gelbooruCmd = {
             await marcarLeidoSeguro(sock, msg);
             await actualizarPresenciaSegura(sock, chatId, 'composing');
 
-            const tagsResueltos = await resolverBusquedaNaturalGelbooru(
-                textoLimpio,
-                apiKey,
-                userId
-            );
+            const tagsResueltos = textoLimpio
+                ? await resolverBusquedaNaturalGelbooru(textoLimpio, apiKey, userId)
+                : '';
 
             let soloImagenes = [];
             let tagsFinales = '';
@@ -306,8 +280,7 @@ export const gelbooruCmd = {
                 tagsFinales = `${tagsResueltos} sort:random`.trim();
                 soloImagenes = await consultarPostsGelbooru(tagsFinales, apiKey, userId);
 
-                // Respaldo con texto original si el autocompletado fue demasiado específico
-                if (soloImagenes.length === 0 && tagsResueltos !== textoLimpio) {
+                if (soloImagenes.length === 0 && tagsResueltos && tagsResueltos !== textoLimpio) {
                     tagsFinales = `${textoLimpio} sort:random`.trim();
                     soloImagenes = await consultarPostsGelbooru(tagsFinales, apiKey, userId);
                 }
@@ -319,7 +292,7 @@ export const gelbooruCmd = {
                     if (soloImagenes.length > 0) break;
                 }
 
-                if (soloImagenes.length === 0 && tagsResueltos !== textoLimpio) {
+                if (soloImagenes.length === 0 && tagsResueltos && tagsResueltos !== textoLimpio) {
                     for (const ratingTag of ratingsSfw) {
                         tagsFinales = `${textoLimpio} ${ratingTag} sort:random`.trim();
                         soloImagenes = await consultarPostsGelbooru(tagsFinales, apiKey, userId);
@@ -333,7 +306,7 @@ export const gelbooruCmd = {
                 await safelyResponse(
                     sock,
                     msg,
-                    `No encontré imágenes compatibles para: *${tagsFinales || baseText}*`,
+                    `No encontré imágenes compatibles para: *${tagsFinales || baseText || 'sort:random'}*`,
                     true
                 );
                 return;
@@ -383,7 +356,7 @@ export const gelbooruCmd = {
             await safelyResponse(
                 sock,
                 msg,
-                'No pude enviar la imagen:(',
+                'Neeko no pudo enviar la imagen:(, habla con mi admin',
                 true
             );
         }

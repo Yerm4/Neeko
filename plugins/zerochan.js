@@ -4,7 +4,32 @@ import {
     actualizarPresenciaSegura
 } from '#core/response.js';
 
-const USER_AGENT = 'NeekoBot/1.0 (WhatsApp Bot)';
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+
+const ALIAS_ZEROCHAN = {
+    miku: 'Hatsune Miku',
+    sukuna: 'Ryomen Sukuna',
+    gojo: 'Gojou Satoru',
+    jjk: 'Jujutsu Kaisen',
+    genshin: 'Genshin Impact',
+    hsr: 'Honkai: Star Rail',
+    csm: 'Chainsaw Man',
+    frieren: 'Sousou no Frieren',
+    ba: 'Blue Archive',
+    nikke: 'GODDESS OF VICTORY: NIKKE',
+    uma: 'Uma Musume Pretty Derby',
+    zzz: 'Zenless Zone Zero',
+    wuwa: 'Wuthering Waves'
+};
+
+function getZerochanHeaders() {
+    const username = (process.env.ZEROCHAN_USERNAME || 'NeekoUser').trim();
+    return {
+        'User-Agent': `NeekoBot - ${username}`,
+        Accept: 'application/json, text/plain, */*',
+        Referer: 'https://www.zerochan.net/'
+    };
+}
 
 function detectarMimetypeYValidez(buffer) {
     if (!Buffer.isBuffer(buffer) || buffer.length < 100) return null;
@@ -29,104 +54,125 @@ function detectarMimetypeYValidez(buffer) {
     return null;
 }
 
-function capitalizarConsulta(texto) {
-    return texto
+function normalizarConsultaZerochan(texto) {
+    const limpio = texto.trim();
+    const lower = limpio.toLowerCase();
+
+    if (ALIAS_ZEROCHAN[lower]) {
+        return ALIAS_ZEROCHAN[lower];
+    }
+
+    return limpio
         .split(/\s+/)
         .filter(Boolean)
-        .map((p) => p.charAt(0).toUpperCase() + p.slice(1).toLowerCase())
+        .map((p) => {
+            const alias = ALIAS_ZEROCHAN[p.toLowerCase()];
+            if (alias) return alias;
+            return p.charAt(0).toUpperCase() + p.slice(1).toLowerCase();
+        })
         .join(' ');
 }
 
-async function resolverEtiquetaZerochan(consulta) {
-    const limpia = consulta.trim();
-    if (!limpia) return '';
+function construirUrlTagZerochan(etiqueta, paramsExtra = 'json&s=fav&l=25') {
+    const slug = encodeURIComponent(etiqueta.trim().replace(/\s+/g, '+'))
+        .replace(/%2B/g, '+')
+        .replace(/%2C/g, ',');
+    return `https://www.zerochan.net/${slug}?${paramsExtra}`;
+}
 
-    try {
-        const suggestUrl = `https://www.zerochan.net/suggest?q=${encodeURIComponent(limpia)}&limit=8`;
-        const res = await fetch(suggestUrl, {
-            headers: {
-                'User-Agent': USER_AGENT,
-                Referer: 'https://www.zerochan.net/'
-            }
+async function fetchZerochanJsonSeguro(initialUrl) {
+    let currentUrl = initialUrl;
+
+    for (let hop = 0; hop < 4; hop++) {
+        const res = await fetch(currentUrl, {
+            headers: getZerochanHeaders(),
+            redirect: 'manual'
         });
 
-        if (res.ok) {
-            const raw = await res.text();
-            const lineas = raw
-                .split(/\r?\n/)
-                .map((l) => l.trim())
-                .filter(Boolean);
+        if (res.status >= 300 && res.status < 400) {
+            const location = res.headers.get('location');
+            if (!location) break;
 
-            const sugerencias = lineas.map((linea) => {
-                const [nombre = '', tipo = ''] = linea.split('|');
-                return { nombre: nombre.trim(), tipo: tipo.trim().toLowerCase() };
-            }).filter((s) => s.nombre);
-
-            if (sugerencias.length > 0) {
-                const exacta = sugerencias.find(
-                    (s) => s.nombre.toLowerCase() === limpia.toLowerCase()
-                );
-                if (exacta) return exacta.nombre;
-
-                const personajeOSerie = sugerencias.find(
-                    (s) => s.tipo === 'character' || s.tipo === 'series' || s.tipo === 'game'
-                );
-                if (personajeOSerie) return personajeOSerie.nombre;
-
-                return sugerencias[0].nombre;
+            const nextUrl = new URL(location, currentUrl);
+            if (!nextUrl.searchParams.has('json')) {
+                nextUrl.searchParams.set('json', '');
+                nextUrl.searchParams.set('s', 'fav');
+                nextUrl.searchParams.set('l', '25');
             }
+            currentUrl = nextUrl.toString();
+            continue;
         }
-    } catch {
-        // Fallback a capitalización directa
+
+        if (res.status === 429) {
+            throw new Error('ZEROCHAN_RATE_LIMIT');
+        }
+
+        if (!res.ok) {
+            console.warn('[Zerochan Debug] HTTP no OK:', res.status, currentUrl);
+            return null;
+        }
+
+        const rawText = await res.text();
+        try {
+            return JSON.parse(rawText);
+        } catch {
+            console.warn('[Zerochan Debug] Respuesta no JSON desde:', currentUrl);
+            return null;
+        }
     }
 
-    return capitalizarConsulta(limpia);
+    return null;
 }
 
-async function consultarZerochanJson(etiqueta) {
-    const slug = encodeURIComponent(etiqueta.replace(/\s+/g, '+')).replace(/%2B/g, '+');
-    const url = `https://www.zerochan.net/${slug}?json&s=fav&l=25`;
+async function buscarItemsZerochan(consultaOriginal) {
+    const limpia = consultaOriginal.trim();
 
-    const res = await fetch(url, {
-        headers: {
-            'User-Agent': USER_AGENT,
-            Accept: 'application/json',
-            Referer: 'https://www.zerochan.net/'
+    // Búsqueda vacía: tomar una página aleatoria del ranking popular de Zerochan
+    if (!limpia) {
+        const paginaAleatoria = Math.floor(Math.random() * 20) + 1;
+        let data = await fetchZerochanJsonSeguro(
+            `https://www.zerochan.net/?json&s=fav&l=25&p=${paginaAleatoria}`
+        );
+
+        if (!Array.isArray(data?.items) || data.items.length === 0) {
+            data = await fetchZerochanJsonSeguro('https://www.zerochan.net/?json&s=fav&l=25&p=1');
         }
-    });
 
-    if (res.status === 429) {
-        throw new Error('ZEROCHAN_RATE_LIMIT');
-    }
-    if (!res.ok) {
-        return [];
+        return {
+            items: Array.isArray(data?.items) ? data.items : [],
+            tagUsado: 'Aleatorio'
+        };
     }
 
-    const data = await res.json();
-    if (Array.isArray(data?.items)) return data.items;
-    if (data?.id) return [data];
-    return [];
+    const normalizada = normalizarConsultaZerochan(limpia);
+    const candidatosQuery = [normalizada];
+
+    const partes = limpia.split(/\s+/).filter(Boolean);
+    if (partes.length >= 2) {
+        const tagsComa = partes
+            .map((p) => ALIAS_ZEROCHAN[p.toLowerCase()] || (p.charAt(0).toUpperCase() + p.slice(1).toLowerCase()))
+            .join(',');
+        candidatosQuery.push(tagsComa);
+    }
+
+    for (const candidato of [...new Set(candidatosQuery)]) {
+        const url = construirUrlTagZerochan(candidato);
+        const data = await fetchZerochanJsonSeguro(url);
+
+        if (Array.isArray(data?.items) && data.items.length > 0) {
+            return { items: data.items, tagUsado: candidato };
+        }
+        if (data?.id) {
+            return { items: [data], tagUsado: candidato };
+        }
+    }
+
+    return { items: [], tagUsado: normalizada };
 }
 
-function construirUrlsDescargaZerochan(item) {
-    const urls = [];
-    const thumb = item?.thumbnail || '';
-
-    if (thumb) {
-        // Intentar versión 600px y full en static.zerochan.net antes que la miniatura de 240px
-        const preview600 = thumb.replace(/\.240\./, '.600.');
-        const fullMatch = thumb.match(/^https?:\/\/s\d+\.zerochan\.net\/(.+?)\.(?:240|600)\.(\d+)\.(jpg|png|webp)$/i);
-        if (fullMatch) {
-            const [, nombreArchivo, id, ext] = fullMatch;
-            urls.push(`https://static.zerochan.net/${nombreArchivo}.full.${id}.${ext}`);
-        }
-        if (preview600 !== thumb) {
-            urls.push(preview600);
-        }
-        urls.push(thumb);
-    }
-
-    return [...new Set(urls)];
+async function obtenerDetalleEntradaZerochan(id) {
+    if (!id) return null;
+    return await fetchZerochanJsonSeguro(`https://www.zerochan.net/${id}?json`);
 }
 
 export const zerochanCmd = {
@@ -140,21 +186,11 @@ export const zerochanCmd = {
         const { sock, msg, chatId, rawText } = ctx;
         const baseText = rawText.replace(/^!(?:zerochan|zc)\s*/i, '').trim();
 
-        if (!baseText) {
-            await safelyResponse(
-                sock,
-                msg,
-                'Escribe el personaje o anime que quieres buscar en Zerochan.\nEjemplo: *!zc sukuna* o *!zc frieren*',
-                true
-            );
-            return;
-        }
-
         if (baseText.toLowerCase() === 'nsfw') {
             await safelyResponse(
                 sock,
                 msg,
-                'Zerochan solo aloja arte e ilustraciones SFW (no tiene contenido explícito). Para búsquedas NSFW usa *!gb* o *!wh*.',
+                'Zerochan solo aloja arte e ilustraciones SFW. Para búsquedas NSFW usa *!gb* o *!wh*.',
                 true
             );
             return;
@@ -164,44 +200,45 @@ export const zerochanCmd = {
             await marcarLeidoSeguro(sock, msg);
             await actualizarPresenciaSegura(sock, chatId, 'composing');
 
-            const etiquetaResuelta = await resolverEtiquetaZerochan(baseText);
-            let items = await consultarZerochanJson(etiquetaResuelta);
-
-            if (items.length === 0) {
-                const fallbackTag = capitalizarConsulta(baseText);
-                if (fallbackTag !== etiquetaResuelta) {
-                    items = await consultarZerochanJson(fallbackTag);
-                }
-            }
+            const { items, tagUsado } = await buscarItemsZerochan(baseText);
 
             if (items.length === 0) {
                 await actualizarPresenciaSegura(sock, chatId, 'paused');
                 await safelyResponse(
                     sock,
                     msg,
-                    `No encontré ilustraciones en Zerochan para: *${baseText}*`,
+                    `No encontré ilustraciones en Zerochan para: *${baseText || 'aleatorio'}*`,
                     true
                 );
                 return;
             }
 
             const elegido = items[Math.floor(Math.random() * items.length)];
-            const candidatosUrl = construirUrlsDescargaZerochan(elegido);
+            const detalle = await obtenerDetalleEntradaZerochan(elegido.id);
+
+            const candidatosUrl = [
+                detalle?.full,
+                detalle?.medium,
+                elegido?.thumbnail?.replace(/\.240\./, '.600.'),
+                elegido?.thumbnail
+            ].filter(Boolean);
 
             let bufferValido = null;
             let mimetypeValido = null;
 
-            for (const url of candidatosUrl) {
+            for (const url of [...new Set(candidatosUrl)]) {
                 try {
                     const resImg = await fetch(url, {
                         headers: {
-                            'User-Agent': USER_AGENT,
-                            Referer: 'https://www.zerochan.net/'
+                            ...getZerochanHeaders(),
+                            Accept: 'image/*,*/*;q=0.8'
                         }
                     });
                     if (!resImg.ok) continue;
 
                     const buf = Buffer.from(await resImg.arrayBuffer());
+                    if (buf.length > MAX_IMAGE_BYTES) continue;
+
                     const mime = detectarMimetypeYValidez(buf);
                     if (mime) {
                         bufferValido = buf;
@@ -209,13 +246,15 @@ export const zerochanCmd = {
                         break;
                     }
                 } catch {
-                    // Probar siguiente URL de respaldo
+                    // Probar siguiente resolución disponible
                 }
             }
 
             if (!bufferValido || !mimetypeValido) {
-                throw new Error('No se pudo descargar una imagen válida de Zerochan');
+                throw new Error(`No se pudo descargar ninguna variante válida para ID ${elegido.id}`);
             }
+
+            const etiquetaMostrar = detalle?.primary || elegido.tag || tagUsado;
 
             await actualizarPresenciaSegura(sock, chatId, 'paused');
             await sock.sendMessage(
@@ -223,7 +262,7 @@ export const zerochanCmd = {
                 {
                     image: bufferValido,
                     mimetype: mimetypeValido,
-                    caption: `🎨 *Zerochan* | 🆔 ${elegido.id}\n🏷️ ${elegido.tag || etiquetaResuelta}`
+                    caption: `🎨 *Zerochan* | 🆔 ${elegido.id}\n🏷️ ${etiquetaMostrar}`
                 },
                 { quoted: msg }
             );

@@ -201,21 +201,13 @@ export const banCmd = {
                 } else if (intentoAutoban) {
                     await safelyResponse(sock, msg, 'Neeko no se va a expulsar a sí misma.', true);
                 } else {
-                    await safelyResponse(sock, msg, 'No encontré a esa persona dentro del grupo.', true);
+                    await safelyResponse(sock, msg, 'Neeko no encontró a esa persona dentro del grupo.', true);
                 }
                 return;
             }
 
             await sock.groupParticipantsUpdate(chatId, objetivos, 'remove');
 
-            if (intentoAdmin) {
-                await safelyResponse(
-                    sock,
-                    msg,
-                    'Expulsé a los miembros válidos, pero omití a los administradores.',
-                    true
-                );
-            }
         } catch (err) {
             console.error('Error al sacar participante:', err);
             await safelyResponse(
