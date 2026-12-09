@@ -38,10 +38,148 @@ function field(number, wireType, payload) {
         : Buffer.concat([tag, payload]);
 }
 
-function normalizarBytes(raw) {
+function readVarint(buf, offset) {
+    let value = 0;
+    let shift = 0;
+    let pos = offset;
+    while (pos < buf.length) {
+        const b = buf[pos++];
+        value += (b & 0x7f) * (2 ** shift);
+        if ((b & 0x80) === 0) {
+            return { value, nextPos: pos };
+        }
+        shift += 7;
+        if (shift > 56) return null;
+    }
+    return null;
+}
+
+function scanWireFields(buf) {
+    const fields = [];
+    if (!(buf instanceof Uint8Array) || buf.length === 0) return fields;
+
+    let pos = 0;
+    while (pos < buf.length) {
+        const tagRes = readVarint(buf, pos);
+        if (!tagRes) break;
+        const tag = tagRes.value;
+        pos = tagRes.nextPos;
+
+        const fieldNo = Math.floor(tag / 8);
+        const wireType = tag % 8;
+        if (fieldNo <= 0) break;
+
+        if (wireType === 0) {
+            const valRes = readVarint(buf, pos);
+            if (!valRes) break;
+            fields.push({ fieldNo, wireType, value: valRes.value });
+            pos = valRes.nextPos;
+        } else if (wireType === 1) {
+            if (pos + 8 > buf.length) break;
+            fields.push({ fieldNo, wireType, bytes: buf.subarray(pos, pos + 8) });
+            pos += 8;
+        } else if (wireType === 2) {
+            const lenRes = readVarint(buf, pos);
+            if (!lenRes) break;
+            const len = lenRes.value;
+            pos = lenRes.nextPos;
+            if (len < 0 || pos + len > buf.length) break;
+            fields.push({ fieldNo, wireType, bytes: buf.subarray(pos, pos + len) });
+            pos += len;
+        } else if (wireType === 5) {
+            if (pos + 4 > buf.length) break;
+            fields.push({ fieldNo, wireType, bytes: buf.subarray(pos, pos + 4) });
+            pos += 4;
+        } else {
+            break;
+        }
+    }
+
+    return fields;
+}
+
+function toUint8Array(input) {
+    if (!input) return null;
+    if (input instanceof Uint8Array) return input;
+    if (input?.buf instanceof Uint8Array) {
+        const start = Number(input.pos) || 0;
+        const end = input.len !== undefined ? Number(input.len) : input.buf.length;
+        return input.buf.subarray(start, end);
+    }
+    return null;
+}
+
+function extraerAudioBytesDeStickerWire(stickerBytes) {
+    const fields = scanWireFields(stickerBytes);
+    for (const f of fields) {
+        if (f.fieldNo === 26 && f.wireType === 2 && f.bytes?.length > 0) {
+            return f.bytes;
+        }
+    }
+    return null;
+}
+
+const FUTURE_PROOF_MESSAGE_FIELDS = new Set([37, 40, 55, 59, 75, 89, 96]);
+
+function extraerStickerYAudioDesdeMessageWire(msgBytes, depth = 0) {
+    if (depth > 3) return null;
+    const fields = scanWireFields(msgBytes);
+
+    for (const f of fields) {
+        if (f.wireType !== 2 || !f.bytes?.length) continue;
+
+        // Caso 1: StickerMessage directo en proto.Message (campo 26)
+        if (f.fieldNo === 26) {
+            const audioBytes = extraerAudioBytesDeStickerWire(f.bytes);
+            if (audioBytes) {
+                return {
+                    source: depth === 0 ? 'direct_field_26' : `nested_${depth}_field_26`,
+                    stickerBytes: f.bytes,
+                    audioBytes
+                };
+            }
+        }
+
+        // Caso 2: Envoltorio de Sound Sticker en proto.Message (campo 134 -> campo 1 -> campo 26)
+        if (f.fieldNo === 134) {
+            const outerFields = scanWireFields(f.bytes);
+            for (const ofield of outerFields) {
+                if (ofield.fieldNo === 1 && ofield.wireType === 2 && ofield.bytes?.length) {
+                    const innerFields = scanWireFields(ofield.bytes);
+                    for (const ifield of innerFields) {
+                        if (ifield.fieldNo === 26 && ifield.wireType === 2 && ifield.bytes?.length) {
+                            const audioBytes = extraerAudioBytesDeStickerWire(ifield.bytes);
+                            return {
+                                source: 'wrapper_field_134',
+                                stickerBytes: ifield.bytes,
+                                audioBytes
+                            };
+                        }
+                    }
+                }
+            }
+        }
+
+        // Caso 3: Envoltorios estándar (ephemeral, viewOnce, lottieSticker, associatedChild)
+        if (FUTURE_PROOF_MESSAGE_FIELDS.has(f.fieldNo)) {
+            const wrapperFields = scanWireFields(f.bytes);
+            for (const wf of wrapperFields) {
+                if (wf.fieldNo === 1 && wf.wireType === 2 && wf.bytes?.length) {
+                    const nested = extraerStickerYAudioDesdeMessageWire(wf.bytes, depth + 1);
+                    if (nested) return nested;
+                }
+            }
+        }
+    }
+
+    return null;
+}
+
+export function normalizarBytes(raw) {
     if (!raw) return null;
     if (Buffer.isBuffer(raw)) return raw.length > 0 ? raw : null;
-    if (raw instanceof Uint8Array || Array.isArray(raw)) {
+    if (raw instanceof Uint8Array) return raw.length > 0 ? Buffer.from(raw) : null;
+    if (Array.isArray(raw)) {
         return raw.length > 0 ? Buffer.from(raw) : null;
     }
     if (typeof raw === 'string') {
@@ -62,7 +200,7 @@ function normalizarBytes(raw) {
     return null;
 }
 
-function normalizarSha256Hex(rawSha) {
+export function normalizarSha256Hex(rawSha) {
     const buf = normalizarBytes(rawSha);
     return buf ? buf.toString('hex') : null;
 }
@@ -123,27 +261,36 @@ export function registrarSoundStickerEntrante(msgId, stickerMsg) {
 
     if (dbKeys.length > 0) {
         guardarReferenciaAudioSticker(dbKeys, audioMessage);
+        console.log('[SoundSticker Debug] Referencia registrada:', {
+            msgId: msgId || null,
+            shaHex: shaHex || null,
+            cacheById: incomingByMsgId.size,
+            cacheBySha: incomingBySha256.size
+        });
     }
 }
 
 export function obtenerAudioDeSoundStickerEntrante(stanzaId, stickerMsg) {
     const now = Date.now();
+    const shaHex = normalizarSha256Hex(stickerMsg?.fileSha256);
 
     if (stickerMsg?.audioMessage) {
+        console.log('[SoundSticker Debug] Audio hallado directamente en stickerCitado.audioMessage');
         return normalizarCamposBinariosAudio(stickerMsg.audioMessage);
     }
 
     if (stanzaId) {
         const byId = incomingByMsgId.get(stanzaId);
         if (byId && byId.expires > now) {
+            console.log('[SoundSticker Debug] Audio hallado en RAM por stanzaId:', stanzaId);
             return normalizarCamposBinariosAudio(byId.audioMessage);
         }
     }
 
-    const shaHex = normalizarSha256Hex(stickerMsg?.fileSha256);
     if (shaHex) {
         const bySha = incomingBySha256.get(shaHex);
         if (bySha && bySha.expires > now) {
+            console.log('[SoundSticker Debug] Audio hallado en RAM por fileSha256:', shaHex);
             return normalizarCamposBinariosAudio(bySha.audioMessage);
         }
     }
@@ -155,9 +302,17 @@ export function obtenerAudioDeSoundStickerEntrante(stanzaId, stickerMsg) {
     if (dbKeys.length > 0) {
         const desdeDb = obtenerReferenciaAudioSticker(dbKeys);
         if (desdeDb) {
+            console.log('[SoundSticker Debug] Audio hallado en SQLite sound_sticker_refs:', dbKeys);
             return normalizarCamposBinariosAudio(desdeDb);
         }
     }
+
+    console.log('[SoundSticker Debug] Audio NO encontrado en caché ni SQLite:', {
+        stanzaId: stanzaId || null,
+        shaHex: shaHex || null,
+        cacheByIdSize: incomingByMsgId.size,
+        cacheByShaSize: incomingBySha256.size
+    });
 
     return null;
 }
@@ -221,78 +376,53 @@ export function installSoundStickerProtoPatch() {
         return rest.uint32(134 * 8 + 2).bytes(futureProof);
     };
 
-    if (proto.Message?.StickerMessage?.decode && proto.Message?.AudioMessage?.decode) {
-        const originalStickerDecode = proto.Message.StickerMessage.decode;
-        proto.Message.StickerMessage.decode = function decodeStickerWithAudio(reader, length) {
-            const startPos = reader.pos;
-            const endPos = length === undefined ? reader.len : reader.pos + length;
-            const sticker = originalStickerDecode.call(this, reader, length);
-
-            if (!sticker.audioMessage && endPos <= reader.len) {
-                const savedPos = reader.pos;
-                reader.pos = startPos;
-                try {
-                    while (reader.pos < endPos) {
-                        const tag = reader.uint32();
-                        const fieldNo = tag >>> 3;
-                        const wireType = tag & 7;
-                        if (fieldNo === 26 && wireType === 2) {
-                            const audioLen = reader.uint32();
-                            sticker.audioMessage = proto.Message.AudioMessage.decode(reader, audioLen);
-                        } else {
-                            reader.skipType(wireType);
-                        }
-                    }
-                } catch {
-                    // Ignorar campos desconocidos no compatibles
-                } finally {
-                    reader.pos = savedPos;
-                }
-            }
-
-            return sticker;
-        };
-    }
-
     if (proto.Message?.decode) {
         const originalMessageDecode = proto.Message.decode;
-        proto.Message.decode = function decodeMessageWithSoundSticker(reader, length) {
-            const startPos = reader.pos;
-            const endPos = length === undefined ? reader.len : reader.pos + length;
-            const msg = originalMessageDecode.call(this, reader, length);
+        proto.Message.decode = function decodeMessageWithSoundSticker(input, ...restArgs) {
+            const rawBytes = toUint8Array(input);
+            const msg = originalMessageDecode.call(this, input, ...restArgs);
 
-            if (!msg.stickerMessage && endPos <= reader.len) {
-                const savedPos = reader.pos;
-                reader.pos = startPos;
+            if (rawBytes && msg && typeof msg === 'object') {
                 try {
-                    while (reader.pos < endPos) {
-                        const tag = reader.uint32();
-                        const fieldNo = tag >>> 3;
-                        const wireType = tag & 7;
-                        if (fieldNo === 134 && wireType === 2) {
-                            const wrapperEnd = reader.uint32() + reader.pos;
-                            while (reader.pos < wrapperEnd) {
-                                const innerTag = reader.uint32();
-                                const innerField = innerTag >>> 3;
-                                const innerWire = innerTag & 7;
-                                if (innerField === 1 && innerWire === 2) {
-                                    const innerLen = reader.uint32();
-                                    const innerMsg = originalMessageDecode.call(this, reader, innerLen);
-                                    if (innerMsg?.stickerMessage) {
-                                        msg.stickerMessage = innerMsg.stickerMessage;
-                                    }
-                                } else {
-                                    reader.skipType(innerWire);
-                                }
-                            }
-                        } else {
-                            reader.skipType(wireType);
+                    const found = extraerStickerYAudioDesdeMessageWire(rawBytes);
+                    if (found) {
+                        let targetSticker =
+                            extraerStickerConAudioDeMessage(msg) ||
+                            msg.stickerMessage ||
+                            msg.lottieStickerMessage?.message?.stickerMessage ||
+                            msg.ephemeralMessage?.message?.stickerMessage ||
+                            msg.viewOnceMessage?.message?.stickerMessage ||
+                            msg.viewOnceMessageV2?.message?.stickerMessage;
+
+                        if (!targetSticker && found.stickerBytes && proto.Message?.StickerMessage?.decode) {
+                            targetSticker = proto.Message.StickerMessage.decode(found.stickerBytes);
+                            msg.stickerMessage = targetSticker;
+                        }
+
+                        if (
+                            targetSticker &&
+                            found.audioBytes &&
+                            !targetSticker.audioMessage &&
+                            proto.Message?.AudioMessage?.decode
+                        ) {
+                            targetSticker.audioMessage = proto.Message.AudioMessage.decode(found.audioBytes);
+                        }
+
+                        if (targetSticker?.audioMessage) {
+                            console.log('[SoundSticker Debug] Audio decodificado desde wire:', {
+                                source: found.source,
+                                shaHex: normalizarSha256Hex(targetSticker.fileSha256),
+                                mimetype: targetSticker.audioMessage.mimetype || null,
+                                seconds: targetSticker.audioMessage.seconds || null,
+                                hasMediaKey: Boolean(targetSticker.audioMessage.mediaKey),
+                                hasDirectPath: Boolean(targetSticker.audioMessage.directPath),
+                                hasUrl: Boolean(targetSticker.audioMessage.url)
+                            });
+                            registrarSoundStickerEntrante(null, targetSticker);
                         }
                     }
-                } catch {
-                    // Ignorar errores en wrappers desconocidos
-                } finally {
-                    reader.pos = savedPos;
+                } catch (err) {
+                    console.warn('[SoundSticker Debug] Error inspeccionando wire bytes:', err.message);
                 }
             }
 
@@ -302,8 +432,8 @@ export function installSoundStickerProtoPatch() {
 
     if (proto.WebMessageInfo?.decode) {
         const originalWebMessageDecode = proto.WebMessageInfo.decode;
-        proto.WebMessageInfo.decode = function decodeWebMessageWithSoundSticker(reader, length) {
-            const info = originalWebMessageDecode.call(this, reader, length);
+        proto.WebMessageInfo.decode = function decodeWebMessageWithSoundSticker(input, ...restArgs) {
+            const info = originalWebMessageDecode.call(this, input, ...restArgs);
             try {
                 const sticker = extraerStickerConAudioDeMessage(info?.message);
                 if (sticker?.audioMessage && info?.key?.id) {

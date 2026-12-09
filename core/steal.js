@@ -23,7 +23,8 @@ import {
 } from '#core/stickerExif.js';
 import {
     sendSoundSticker,
-    obtenerAudioDeSoundStickerEntrante
+    obtenerAudioDeSoundStickerEntrante,
+    normalizarSha256Hex
 } from '#core/soundSticker.js';
 
 function obtenerDuracionWebpSegundos(webpBuffer, fallbackSeg = 5) {
@@ -91,6 +92,11 @@ async function asegurarAudioOggOpus(rawAudioBuffer, duracionSeg = 5) {
                 { stdio: ['ignore', 'ignore', 'pipe'] }
             );
 
+            let stderr = '';
+            proc.stderr.on('data', (chunk) => {
+                stderr = (stderr + chunk.toString()).slice(-1000);
+            });
+
             const timer = setTimeout(() => proc.kill('SIGKILL'), 20_000);
             proc.on('error', (err) => {
                 clearTimeout(timer);
@@ -99,7 +105,7 @@ async function asegurarAudioOggOpus(rawAudioBuffer, duracionSeg = 5) {
             proc.on('close', (code) => {
                 clearTimeout(timer);
                 if (code === 0) resolve();
-                else reject(new Error(`ffmpeg terminó con código ${code}`));
+                else reject(new Error(`ffmpeg código ${code}: ${stderr.trim()}`));
             });
         });
 
@@ -107,7 +113,8 @@ async function asegurarAudioOggOpus(rawAudioBuffer, duracionSeg = 5) {
         return oggBuffer.length > 64 && oggBuffer.subarray(0, 4).toString('ascii') === 'OggS'
             ? oggBuffer
             : null;
-    } catch {
+    } catch (err) {
+        console.warn('[Steal Debug] Error convirtiendo audio a OGG/Opus:', err.message);
         return null;
     } finally {
         await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
@@ -157,6 +164,17 @@ export async function robarSticker(ctx, { ctxInfo, mensajeCitado, stickerCitado 
         );
         const isFromMe = Boolean(quotedParticipant && selfIds.has(quotedParticipant));
 
+        console.log('[Steal Debug] Iniciando robo de sticker:', {
+            chatId,
+            stanzaId: ctxInfo.stanzaId || null,
+            quotedParticipant: quotedParticipant || null,
+            isFromMe,
+            mensajeCitadoKeys: Object.keys(mensajeCitado || {}),
+            stickerCitadoKeys: Object.keys(stickerCitado || {}),
+            tieneAudioDirecto: Boolean(stickerCitado?.audioMessage),
+            sha256CitadoHex: normalizarSha256Hex(stickerCitado?.fileSha256)
+        });
+
         const quotedKey = {
             remoteJid: chatId,
             fromMe: isFromMe,
@@ -181,6 +199,16 @@ export async function robarSticker(ctx, { ctxInfo, mensajeCitado, stickerCitado 
         let audioDuration = null;
 
         const audioMessage = obtenerAudioDeSoundStickerEntrante(ctxInfo.stanzaId, stickerCitado);
+
+        console.log('[Steal Debug] Resultado búsqueda audioMessage:', {
+            encontrado: Boolean(audioMessage),
+            mimetype: audioMessage?.mimetype || null,
+            seconds: audioMessage?.seconds || null,
+            hasMediaKey: Boolean(audioMessage?.mediaKey),
+            hasDirectPath: Boolean(audioMessage?.directPath),
+            hasUrl: Boolean(audioMessage?.url)
+        });
+
         if (audioMessage) {
             try {
                 const downloadedAudio = await downloadMediaMessage(
@@ -196,18 +224,30 @@ export async function robarSticker(ctx, { ctxInfo, mensajeCitado, stickerCitado 
                     }
                 );
 
+                console.log('[Steal Debug] Descarga de audio:', {
+                    bytes: downloadedAudio?.length || 0,
+                    headerHex: Buffer.isBuffer(downloadedAudio)
+                        ? downloadedAudio.subarray(0, 8).toString('hex')
+                        : null
+                });
+
                 if (Buffer.isBuffer(downloadedAudio) && downloadedAudio.length > 0) {
                     const duracionDetectada = Number(audioMessage.seconds) > 0
                         ? Number(audioMessage.seconds)
                         : obtenerDuracionWebpSegundos(bufferMedia, 5);
 
                     audioBuffer = await asegurarAudioOggOpus(downloadedAudio, duracionDetectada);
+                    console.log('[Steal Debug] Normalización OGG/Opus:', {
+                        exito: Boolean(audioBuffer),
+                        bytesOgg: audioBuffer?.length || 0,
+                        duracionDetectada
+                    });
                     if (audioBuffer) {
                         audioDuration = duracionDetectada;
                     }
                 }
             } catch (err) {
-                console.warn('No se pudo descargar la pista de audio del sound sticker citado:', err.message);
+                console.warn('[Steal Debug] Falló downloadMediaMessage del audio:', err.message);
             }
         }
 
@@ -229,6 +269,7 @@ export async function robarSticker(ctx, { ctxInfo, mensajeCitado, stickerCitado 
                 obtenerAudioStickerPorBuffer(bufferMedia) ||
                 obtenerAudioStickerPorBuffer(bufferReetiquetado);
             if (audioPrevio?.audioBuffer) {
+                console.log('[Steal Debug] Audio recuperado desde SQLite stickers (.ogg local)');
                 audioBuffer = audioPrevio.audioBuffer;
                 audioDuration = audioPrevio.audioDuration;
             }
@@ -254,6 +295,13 @@ export async function robarSticker(ctx, { ctxInfo, mensajeCitado, stickerCitado 
 
         await actualizarPresenciaSegura(sock, chatId, 'paused');
 
+        console.log('[Steal Debug] Enviando sticker robado:', {
+            conAudio: Boolean(audioBuffer),
+            audioBytes: audioBuffer?.length || 0,
+            audioDuration: audioDuration || null,
+            esAnimado
+        });
+
         if (audioBuffer) {
             try {
                 await sendSoundSticker(sock, chatId, bufferReetiquetado, audioBuffer, {
@@ -262,7 +310,7 @@ export async function robarSticker(ctx, { ctxInfo, mensajeCitado, stickerCitado 
                 });
                 return;
             } catch (err) {
-                console.error('Falló envío de sound sticker re-etiquetado, enviando como animado:', err);
+                console.error('[Steal Debug] Falló envío de sound sticker re-etiquetado:', err);
             }
         }
 

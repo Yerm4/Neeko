@@ -89,14 +89,23 @@ function serializarAudioMessage(audioMsg) {
 
         if (Buffer.isBuffer(valor)) {
             copia[clave] = { __b64: valor.toString('base64') };
-        } else if (valor instanceof Uint8Array || Array.isArray(valor)) {
+        } else if (valor instanceof Uint8Array) {
             copia[clave] = { __b64: Buffer.from(valor).toString('base64') };
-        } else if (typeof valor === 'object' && Object.keys(valor).every((k) => /^\d+$/.test(k))) {
-            const bytes = Object.keys(valor)
-                .sort((a, b) => Number(a) - Number(b))
-                .map((k) => Number(valor[k]));
-            copia[clave] = { __b64: Buffer.from(bytes).toString('base64') };
-        } else if (typeof valor === 'bigint' || typeof valor?.toNumber === 'function') {
+        } else if (Array.isArray(valor)) {
+            if (valor.length > 0 && valor.every((n) => typeof n === 'number')) {
+                copia[clave] = { __b64: Buffer.from(valor).toString('base64') };
+            }
+        } else if (typeof valor === 'object') {
+            const keys = Object.keys(valor);
+            if (keys.length > 0 && keys.every((k) => /^\d+$/.test(k))) {
+                const bytes = keys
+                    .sort((a, b) => Number(a) - Number(b))
+                    .map((k) => Number(valor[k]));
+                copia[clave] = { __b64: Buffer.from(bytes).toString('base64') };
+            } else if (typeof valor.toNumber === 'function') {
+                copia[clave] = valor.toNumber();
+            }
+        } else if (typeof valor === 'bigint') {
             copia[clave] = Number(valor);
         } else {
             copia[clave] = valor;
@@ -152,8 +161,8 @@ export function guardarReferenciaAudioSticker(keys, audioMessage) {
                 LIMIT 1000
             );
         `);
-    } catch {
-        // No interrumpir flujo si falla caché en disco
+    } catch (err) {
+        console.warn('[SoundSticker DB] Error guardando referencia:', err.message);
     }
 }
 
@@ -174,8 +183,8 @@ export function obtenerReferenciaAudioSticker(keys) {
                 if (decoded) return decoded;
             }
         }
-    } catch {
-        // Ignorar errores de lectura
+    } catch (err) {
+        console.warn('[SoundSticker DB] Error leyendo referencia:', err.message);
     }
 
     return null;
