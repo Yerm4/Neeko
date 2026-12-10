@@ -29,7 +29,7 @@ const RESPUESTAS_SUELTAS = new Map([
         archivo: 'media/audio/illojuan.mp3',
         mimetype: 'audio/mpeg',
         ptt: false,
-        citar: false,
+        citar: true,
         cooldown: 30 * 60 * 1000
     }],
     ['gato', { 
