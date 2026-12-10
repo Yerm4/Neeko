@@ -1,10 +1,53 @@
-import { safelyResponse } from '#core/response.js';
+import { marcarLeidoSeguro, actualizarPresenciaSegura, safelyResponse } from '#core/response.js';
 import { isSpam } from '#core/cooldown.js';
+import { SETTINGS } from '#config/settings.js'
+import { readFile } from 'node:fs/promises'
+import path from 'node:path'
 
+const cacheAssets = new Map()
+async function obtenerBufferAsset(rutaRelativa) {
+    if (cacheAssets.has(rutaRelativa)) {
+        return cacheAssets.get(rutaRelativa)
+    }
+
+    const rutaCompleta = path.resolve("assets", rutaRelativa)
+    const buffer = await readFile(rutaCompleta)
+    cacheAssets.set(rutaRelativa, buffer)
+    return buffer
+}
+
+const botName = SETTINGS.botName
 const RESPUESTAS_SUELTAS = new Map([
-    ['hola', { texto: (ctx) => `*${ctx.botState.botName}*`, citar: false, cooldown: 30 * 60 * 1000 }],
-    ['buenas', { texto: (ctx) => `*${ctx.botState.botName}*`, citar: false, cooldown: 30 * 60 * 1000 }],
-    ['gato', { texto: () => '🐱 miau', citar: true, cooldown: 10 * 60 * 1000 }]
+    ['hola', { 
+        tipo: "texto",
+        texto: `*${botName}*`, 
+        citar: false, 
+        cooldown: 30 * 60 * 1000 
+    }],
+    ['tetas', {
+        tipo: "audio",
+        archivo: 'media/audio/illojuan.mp3',
+        mimetype: 'audio/mpeg',
+        ptt: false,
+        citar: false,
+        cooldown: 30 * 60 * 1000
+    }],
+    ['gato', { 
+        tipo: "texto",
+        texto: '🐱 miau', 
+        citar: false, 
+        cooldown: 10 * 60 * 1000 
+    }]
+    /* ['archivooo', {
+        tipo: "documento",
+        archivo: "docs/ejemplo.pdf",
+        nombreDescarga: "nose.pdf",
+        mimetype: "application/pdf",
+        texto: "documento enviado",
+        citar: true,
+        cooldown: 30 * 60 * 1000
+    }]
+    */
 ]);
 
 function escapaRegex(str) {
@@ -12,7 +55,7 @@ function escapaRegex(str) {
 }
 
 export async function randomCmd(ctx) {
-    const { sock, msg, text } = ctx;
+    const { sock, msg, text, chatId } = ctx;
     const limpio = text.trim().toLowerCase();
 
     if (!limpio) {
@@ -28,13 +71,54 @@ export async function randomCmd(ctx) {
                 return true;
             }
 
-            const contenido = typeof regla.texto === 'function' ? regla.texto(ctx) : regla.texto;
-            await safelyResponse(sock, msg, contenido, regla.citar);
-            return true;
+            const tipo = regla?.tipo
+            const citar = Boolean(regla?.citar)
+            const urlArchivo = regla?.archivo 
+            const contenido = regla?.texto;
+            const mimetype = regla?.mimetype
+            const ptt = Boolean(regla?.ptt)
+            if (tipo === "texto") {
+                await safelyResponse(sock, msg, contenido, citar);
+            }
+            if (tipo === "audio") {
+                try {
+                    await marcarLeidoSeguro(sock, msg)
+                    await actualizarPresenciaSegura(sock, chatId, "recording")
+                    const bufferAudio = await obtenerBufferAsset(urlArchivo)
+                    await actualizarPresenciaSegura(sock, chatId, "paused")
+                    await sock.sendMessage(chatId, {
+                        audio: bufferAudio,
+                        mimetype: mimetype || "audio/mpeg",
+                        ptt: ptt
+                    }, citar ? { quoted: msg } : {}
+                    )
+                } catch (error) {
+                    await actualizarPresenciaSegura(sock, chatId, "paused")
+                    console.log(`Error en random.js: ${error}`)
+                }
+            }
+            if (tipo === "documento") {
+                    try {
+                            const nombreDescarga = regla?.nombreDescarga
+                        await marcarLeidoSeguro(sock, msg)
+                        await actualizarPresenciaSegura(sock, chatId, "composing")
+                        const bufferDoc = await obtenerBufferAsset(urlArchivo)
+                        await actualizarPresenciaSegura(sock, chatId, "paused")
+                        await sock.sendMessage(chatId, {
+                            document: bufferDoc,
+                            fileName: nombreDescarga,
+                            mimetype: mimetype,
+                            caption: contenido
+                        }, citar ? { quoted: msg } : {}
+                        )
+                    } catch (error) {
+                        await actualizarPresenciaSegura(sock, chatId, "paused")
+                        console.log(`Error en random.js: ${error}`)
+                    }
+            }
+            return true
         }
     }
 
     return false;
 }
-
-/* queria hacer una limpieza de estos stickers con audio que no se robaron bien, iba a hacerlo manualmente, creo que es la unica manera, no me fastidia, asi que me preguntaba como copiar la carpeta de stickers a mi pc y asi ir viendo, ya que no creo exista algo para poder ver imagenes desde terminal, y como luego moveria toda la nueva carpeta al vps otra vez, quiza se pueda mas rapido con interserver (el del vps)? */
