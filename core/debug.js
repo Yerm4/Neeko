@@ -4,7 +4,7 @@ import pino from 'pino';
 // INTERRUPTOR PRINCIPAL DE DIAGNÓSTICO
 // Cambia a `false` cuando termines de depurar
 // ==========================================
-const FORZAR_DEBUG_DIAGNOSTICO = true;
+const FORZAR_DEBUG_DIAGNOSTICO = false;
 
 export const DEBUG_DIAGNOSTICO =
     FORZAR_DEBUG_DIAGNOSTICO || process.env.DEBUG_DIAGNOSTICO === 'true';
