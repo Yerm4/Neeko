@@ -29,6 +29,10 @@ import {
     rawWarn,
     rawError
 } from '#core/debug.js';
+import {
+    iniciarVigilanteSecretaria,
+    detenerVigilanteSecretaria
+} from '#core/secretariaWorker.js';
 
 try {
     process.loadEnvFile?.();
@@ -394,6 +398,7 @@ async function startNeeko() {
                 isConnecting = false;
                 isSocketOpen = false;
                 connectedAtSec = 0;
+                detenerVigilanteSecretaria();
                 if (watchdogTimer) {
                     clearInterval(watchdogTimer);
                     watchdogTimer = null;
@@ -444,6 +449,9 @@ async function startNeeko() {
                 reconnectAttempts = 0;
                 connectedAtSec = Math.floor(Date.now() / 1000);
                 startZombieWatchdog(sock);
+                iniciarVigilanteSecretaria(sock, {
+                    isActiveSocket: () => globalSock === sock && isSocketOpen && !isShuttingDown
+                });
 
                 syncBotIdentities(sock);
                 console.log(`¡${SETTINGS.botName} conectado exitosamente a WhatsApp!`);
@@ -632,6 +640,7 @@ async function shutdownNeeko() {
     if (watchdogTimer) {
         clearInterval(watchdogTimer);
         watchdogTimer = null;
+        detenerVigilanteSecretaria();
     }
     if (dedupCleanupTimer) {
         clearInterval(dedupCleanupTimer);

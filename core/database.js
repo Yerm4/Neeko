@@ -59,6 +59,31 @@ export function getBotDb() {
                 audio_duration REAL,
                 updated_at INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS recordatorios (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id TEXT NOT NULL,
+                mensaje TEXT NOT NULL,
+                fecha_ejecucion INTEGER NOT NULL,
+                completado INTEGER NOT NULL DEFAULT 0,
+                creado_en INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_recordatorios_pendientes
+                ON recordatorios(completado, fecha_ejecucion);
+
+            CREATE TABLE IF NOT EXISTS gastos (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id TEXT NOT NULL,
+                monto REAL NOT NULL,
+                moneda TEXT NOT NULL DEFAULT 'USD',
+                categoria TEXT NOT NULL,
+                descripcion TEXT NOT NULL,
+                fecha INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_gastos_chat_fecha
+                ON gastos(chat_id, fecha);
         `);
 
         const migraciones = [
@@ -66,7 +91,9 @@ export function getBotDb() {
             'ALTER TABLE group_settings ADD COLUMN rs_enabled INTEGER NOT NULL DEFAULT 1;',
             'ALTER TABLE group_settings ADD COLUMN nsfw_enabled INTEGER NOT NULL DEFAULT 0;',
             'ALTER TABLE stickers ADD COLUMN has_audio INTEGER NOT NULL DEFAULT 0;',
-            'ALTER TABLE stickers ADD COLUMN audio_duration REAL;'
+            'ALTER TABLE stickers ADD COLUMN audio_duration REAL;',
+            "ALTER TABLE gastos ADD COLUMN chat_id TEXT NOT NULL DEFAULT '';",
+            "ALTER TABLE gastos ADD COLUMN moneda TEXT NOT NULL DEFAULT 'USD';"
         ];
 
         for (const sql of migraciones) {
@@ -508,4 +535,191 @@ export function contarStickers() {
     };
 
     return total;
+}
+
+// ==========================================
+// MÓDULO SECRETARIA PERSONAL (RECORDATORIOS Y GASTOS)
+// ==========================================
+
+export function crearRecordatorio({ chatId, mensaje, fechaEjecucion }) {
+    const db = getBotDb();
+    const creadoEn = Date.now();
+
+    const info = db.prepare(`
+        INSERT INTO recordatorios (chat_id, mensaje, fecha_ejecucion, completado, creado_en)
+        VALUES (:chatId, :mensaje, :fechaEjecucion, 0, :creadoEn)
+    `).run({
+        chatId,
+        mensaje,
+        fechaEjecucion: Math.floor(fechaEjecucion),
+        creadoEn
+    });
+
+    return {
+        id: Number(info.lastInsertRowid),
+        chat_id: chatId,
+        mensaje,
+        fecha_ejecucion: Math.floor(fechaEjecucion),
+        completado: 0,
+        creado_en: creadoEn
+    };
+}
+
+export function listarRecordatoriosPendientes(chatIds) {
+    const db = getBotDb();
+    const listaIds = [...new Set((Array.isArray(chatIds) ? chatIds : [chatIds]).filter(Boolean))];
+    if (!listaIds.length) return [];
+
+    const placeholders = listaIds.map(() => '?').join(', ');
+    return db.prepare(`
+        SELECT id, chat_id, mensaje, fecha_ejecucion, completado, creado_en
+        FROM recordatorios
+        WHERE completado = 0 AND chat_id IN (${placeholders})
+        ORDER BY fecha_ejecucion ASC
+    `).all(...listaIds);
+}
+
+export function eliminarRecordatorio(chatIds, id) {
+    const db = getBotDb();
+    const recordatorioId = Number(id);
+    if (!Number.isInteger(recordatorioId) || recordatorioId <= 0) {
+        return { eliminado: false, registro: null };
+    }
+
+    const listaIds = [...new Set((Array.isArray(chatIds) ? chatIds : [chatIds]).filter(Boolean))];
+    if (!listaIds.length) return { eliminado: false, registro: null };
+
+    const placeholders = listaIds.map(() => '?').join(', ');
+    const registro = db.prepare(`
+        SELECT id, chat_id, mensaje, fecha_ejecucion
+        FROM recordatorios
+        WHERE id = ? AND completado = 0 AND chat_id IN (${placeholders})
+    `).get(recordatorioId, ...listaIds);
+
+    if (!registro) {
+        return { eliminado: false, registro: null };
+    }
+
+    const info = db.prepare(`
+        DELETE FROM recordatorios
+        WHERE id = ? AND completado = 0 AND chat_id IN (${placeholders})
+    `).run(recordatorioId, ...listaIds);
+
+    return {
+        eliminado: info.changes > 0,
+        registro
+    };
+}
+
+export function obtenerRecordatoriosVencidos(ahoraMs = Date.now()) {
+    const db = getBotDb();
+    return db.prepare(`
+        SELECT id, chat_id, mensaje, fecha_ejecucion, creado_en
+        FROM recordatorios
+        WHERE completado = 0 AND fecha_ejecucion <= :ahoraMs
+        ORDER BY fecha_ejecucion ASC
+    `).all({ ahoraMs: Math.floor(ahoraMs) });
+}
+
+export function marcarRecordatorioCompletado(id) {
+    const db = getBotDb();
+    const info = db.prepare(`
+        UPDATE recordatorios
+        SET completado = 1
+        WHERE id = :id AND completado = 0
+    `).run({ id: Number(id) });
+
+    return info.changes > 0;
+}
+
+export function revertirRecordatorioPendiente(id) {
+    const db = getBotDb();
+    db.prepare(`
+        UPDATE recordatorios
+        SET completado = 0
+        WHERE id = :id
+    `).run({ id: Number(id) });
+}
+
+export function normalizarMoneda(rawMoneda) {
+    if (!rawMoneda || typeof rawMoneda !== 'string') return 'USD';
+    const limpia = rawMoneda.trim().toUpperCase();
+    if (
+        limpia === 'VES' ||
+        limpia === 'BS' ||
+        limpia === 'BS.' ||
+        limpia === 'BSD' ||
+        limpia === 'BOLIVAR' ||
+        limpia === 'BOLIVARES' ||
+        limpia === 'BOLÍVAR' ||
+        limpia === 'BOLÍVARES'
+    ) {
+        return 'VES';
+    }
+    return 'USD';
+}
+
+export function registrarGasto({ chatId, monto, moneda = 'USD', categoria, descripcion, fecha = Date.now() }) {
+    const db = getBotDb();
+    const montoNum = Number(monto);
+    const monedaNorm = normalizarMoneda(moneda);
+    const fechaMs = Math.floor(fecha);
+
+    const info = db.prepare(`
+        INSERT INTO gastos (chat_id, monto, moneda, categoria, descripcion, fecha)
+        VALUES (:chatId, :monto, :moneda, :categoria, :descripcion, :fecha)
+    `).run({
+        chatId,
+        monto: montoNum,
+        moneda: monedaNorm,
+        categoria,
+        descripcion,
+        fecha: fechaMs
+    });
+
+    return {
+        id: Number(info.lastInsertRowid),
+        chat_id: chatId,
+        monto: montoNum,
+        moneda: monedaNorm,
+        categoria,
+        descripcion,
+        fecha: fechaMs
+    };
+}
+
+export function consultarGastos({ chatIds, desdeMs, hastaMs }) {
+    const db = getBotDb();
+    const listaIds = [...new Set((Array.isArray(chatIds) ? chatIds : [chatIds]).filter(Boolean))];
+    if (!listaIds.length) {
+        return { totalesPorMoneda: [], movimientos: [] };
+    }
+
+    const placeholders = listaIds.map(() => '?').join(', ');
+    const desde = Math.floor(desdeMs);
+    const hasta = Math.floor(hastaMs);
+
+    const totalesPorMoneda = db.prepare(`
+        SELECT
+            moneda,
+            ROUND(COALESCE(SUM(monto), 0), 2) AS total,
+            COUNT(*) AS cantidad
+        FROM gastos
+        WHERE chat_id IN (${placeholders}) AND fecha >= ? AND fecha <= ?
+        GROUP BY moneda
+        ORDER BY moneda ASC
+    `).all(...listaIds, desde, hasta);
+
+    const movimientos = db.prepare(`
+        SELECT id, monto, moneda, categoria, descripcion, fecha
+        FROM gastos
+        WHERE chat_id IN (${placeholders}) AND fecha >= ? AND fecha <= ?
+        ORDER BY fecha DESC
+        LIMIT 50
+    `).all(...listaIds, desde, hasta);
+
+    return {
+        totalesPorMoneda,
+        movimientos
+    };
 }

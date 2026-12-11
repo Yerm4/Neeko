@@ -43,6 +43,7 @@ import { toVidCmd } from './tovid.js';
 import { gelbooruCmd } from './gelbooru.js';
 import { wallhavenCmd } from './wallhaven.js';
 import { zerochanCmd } from './zerochan.js';
+import { secretariaCmd } from './secretaria.js'
 
 import { randomCmd } from './random.js';
 
@@ -82,7 +83,8 @@ const listCmds = [
     toVidCmd,
     gelbooruCmd,
     wallhavenCmd,
-    zerochanCmd
+    zerochanCmd,
+    secretariaCmd
 ];
 
 const cmdMap = new Map();
@@ -140,6 +142,10 @@ export async function processCmd(ctx) {
     }
 
     if (cmd.onlyGroup && !isGroup) {
+        return;
+    }
+
+    if (cmd.onlyPrivate && isGroup) {
         return;
     }
 
