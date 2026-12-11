@@ -2,9 +2,9 @@ import pino from 'pino';
 
 // ==========================================
 // INTERRUPTOR PRINCIPAL DE DIAGNÓSTICO
-// Cambia a `true` (o pon DEBUG_DIAGNOSTICO=true en .env) cuando necesites depurar
+// Cambia a `false` cuando termines de depurar
 // ==========================================
-const FORZAR_DEBUG_DIAGNOSTICO = false;
+const FORZAR_DEBUG_DIAGNOSTICO = true;
 
 export const DEBUG_DIAGNOSTICO =
     FORZAR_DEBUG_DIAGNOSTICO || process.env.DEBUG_DIAGNOSTICO === 'true';
@@ -88,7 +88,7 @@ export function iniciarDiagnostico() {
 }
 
 export function createWaLogger() {
-    return pino({ level: DEBUG_DIAGNOSTICO ? 'warn' : 'silent' });
+    return pino({ level: DEBUG_DIAGNOSTICO ? 'info' : 'silent' });
 }
 
 export function diag(...args) {
@@ -108,7 +108,10 @@ export function diagUpsert(type, messages) {
 
 export function diagMensajeSinCuerpo(chatId, msg) {
     if (!DEBUG_DIAGNOSTICO) return;
+    const participant = msg?.key?.participant || msg?.participant || 'N/A';
+    const participantAlt = msg?.key?.participantAlt || msg?.participantAlt || 'N/A';
+    const remoteJidAlt = msg?.key?.remoteJidAlt || 'N/A';
     rawLog(
-        `[DIAG] Mensaje sin cuerpo en ${chatId} | stubType=${msg?.messageStubType ?? 'N/A'} | params=${JSON.stringify(msg?.messageStubParameters || [])}`
+        `[DIAG] Mensaje sin cuerpo en ${chatId} | id=${msg?.key?.id ?? 'N/A'} | participant=${participant} | participantAlt=${participantAlt} | remoteJidAlt=${remoteJidAlt} | stubType=${msg?.messageStubType ?? 'N/A'} | params=${JSON.stringify(msg?.messageStubParameters || [])}`
     );
 }

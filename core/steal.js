@@ -20,8 +20,7 @@ import {
 import {
     sendSoundSticker,
     resolverAudioParaSticker,
-    obtenerDuracionWebpSegundos,
-    normalizarSha256Hex
+    obtenerDuracionWebpSegundos
 } from '#core/soundSticker.js';
 
 export function extraerStickerDeMensaje(mensajeObj) {
@@ -66,15 +65,6 @@ export async function robarSticker(ctx, { ctxInfo, mensajeCitado, stickerCitado 
             ].filter(Boolean)
         );
         const isFromMe = Boolean(quotedParticipant && selfIds.has(quotedParticipant));
-
-        console.log('[Steal Debug] Iniciando robo de sticker:', {
-            chatId,
-            stanzaId: ctxInfo.stanzaId || null,
-            quotedParticipant: quotedParticipant || null,
-            isFromMe,
-            tieneAudioDirecto: Boolean(stickerCitado?.audioMessage),
-            sha256CitadoHex: normalizarSha256Hex(stickerCitado?.fileSha256)
-        });
 
         const quotedKey = {
             remoteJid: chatId,
@@ -143,14 +133,6 @@ export async function robarSticker(ctx, { ctxInfo, mensajeCitado, stickerCitado 
 
         await actualizarPresenciaSegura(sock, chatId, 'paused');
 
-        console.log('[Steal Debug] Enviando sticker robado:', {
-            conAudio: Boolean(audioBuffer),
-            origenAudio: audioResuelto?.source || null,
-            audioBytes: audioBuffer?.length || 0,
-            audioDuration,
-            esAnimado
-        });
-
         if (audioBuffer) {
             try {
                 await sendSoundSticker(sock, chatId, bufferReetiquetado, audioBuffer, {
@@ -159,7 +141,7 @@ export async function robarSticker(ctx, { ctxInfo, mensajeCitado, stickerCitado 
                 });
                 return;
             } catch (err) {
-                console.error('[Steal Debug] Falló envío de sound sticker re-etiquetado:', err);
+                console.error('Falló envío de sound sticker re-etiquetado:', err);
             }
         }
 

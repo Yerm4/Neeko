@@ -306,8 +306,7 @@ export async function asegurarAudioOggOpus(rawAudioBuffer, maxDuracionSeg = 30) 
         return oggBuffer.length > 64 && oggBuffer.subarray(0, 4).toString('ascii') === 'OggS'
             ? oggBuffer
             : null;
-    } catch (err) {
-        console.warn('[SoundSticker Debug] Error convirtiendo audio a OGG/Opus:', err.message);
+    } catch {
         return null;
     } finally {
         await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
@@ -359,12 +358,6 @@ export function registrarSoundStickerEntrante(msgId, stickerMsg) {
 
     if (dbKeys.length > 0) {
         guardarReferenciaAudioSticker(dbKeys, audioMessage);
-        console.log('[SoundSticker Debug] Referencia registrada:', {
-            msgId: msgId || null,
-            shaHex: shaHex || null,
-            cacheById: incomingByMsgId.size,
-            cacheBySha: incomingBySha256.size
-        });
     }
 }
 
@@ -373,14 +366,12 @@ export function obtenerAudioDeSoundStickerEntrante(stanzaId, stickerMsg) {
     const shaHex = normalizarSha256Hex(stickerMsg?.fileSha256);
 
     if (stickerMsg?.audioMessage) {
-        console.log('[SoundSticker Debug] Audio hallado directamente en stickerCitado.audioMessage');
         return normalizarCamposBinariosAudio(stickerMsg.audioMessage);
     }
 
     if (stanzaId) {
         const byId = incomingByMsgId.get(stanzaId);
         if (byId && byId.expires > now) {
-            console.log('[SoundSticker Debug] Audio hallado en RAM por stanzaId:', stanzaId);
             return normalizarCamposBinariosAudio(byId.audioMessage);
         }
     }
@@ -388,7 +379,6 @@ export function obtenerAudioDeSoundStickerEntrante(stanzaId, stickerMsg) {
     if (shaHex) {
         const bySha = incomingBySha256.get(shaHex);
         if (bySha && bySha.expires > now) {
-            console.log('[SoundSticker Debug] Audio hallado en RAM por fileSha256:', shaHex);
             return normalizarCamposBinariosAudio(bySha.audioMessage);
         }
     }
@@ -400,17 +390,9 @@ export function obtenerAudioDeSoundStickerEntrante(stanzaId, stickerMsg) {
     if (dbKeys.length > 0) {
         const desdeDb = obtenerReferenciaAudioSticker(dbKeys);
         if (desdeDb) {
-            console.log('[SoundSticker Debug] Audio hallado en SQLite sound_sticker_refs:', dbKeys);
             return normalizarCamposBinariosAudio(desdeDb);
         }
     }
-
-    console.log('[SoundSticker Debug] Audio NO encontrado en caché ni SQLite:', {
-        stanzaId: stanzaId || null,
-        shaHex: shaHex || null,
-        cacheByIdSize: incomingByMsgId.size,
-        cacheByShaSize: incomingBySha256.size
-    });
 
     return null;
 }
@@ -433,12 +415,6 @@ export async function resolverAudioParaSticker(
     for (const buf of candidatosWebp) {
         const previo = obtenerAudioStickerPorBuffer(buf);
         if (previo?.audioBuffer) {
-            console.log('[SoundSticker Debug] Audio recuperado desde disco por hash WebP:', {
-                origin: previo.origin,
-                webpHash: previo.webpHash,
-                bytes: previo.audioBuffer.length,
-                duration: previo.audioDuration || null
-            });
             return {
                 audioBuffer: previo.audioBuffer,
                 audioDuration: previo.audioDuration || null,
@@ -467,13 +443,6 @@ export async function resolverAudioParaSticker(
             }
         );
 
-        console.log('[SoundSticker Debug] Descarga de audio bajo demanda:', {
-            bytes: downloadedAudio?.length || 0,
-            headerHex: Buffer.isBuffer(downloadedAudio)
-                ? downloadedAudio.subarray(0, 8).toString('hex')
-                : null
-        });
-
         if (!Buffer.isBuffer(downloadedAudio) || downloadedAudio.length === 0) {
             return null;
         }
@@ -497,19 +466,12 @@ export async function resolverAudioParaSticker(
             vincularAudioAWebp(buf, audioBuffer, duracionDetectada);
         }
 
-        console.log('[SoundSticker Debug] Audio normalizado y vinculado a hash WebP:', {
-            bytesOgg: audioBuffer.length,
-            duracionDetectada,
-            variantesVinculadas: candidatosWebp.length
-        });
-
         return {
             audioBuffer,
             audioDuration: duracionDetectada,
             source: 'whatsapp_download'
         };
-    } catch (err) {
-        console.warn('[SoundSticker Debug] Falló descarga de audio bajo demanda:', err.message);
+    } catch {
         return null;
     }
 }
@@ -606,20 +568,11 @@ export function installSoundStickerProtoPatch() {
                         }
 
                         if (targetSticker?.audioMessage) {
-                            console.log('[SoundSticker Debug] Audio decodificado desde wire:', {
-                                source: found.source,
-                                shaHex: normalizarSha256Hex(targetSticker.fileSha256),
-                                mimetype: targetSticker.audioMessage.mimetype || null,
-                                seconds: targetSticker.audioMessage.seconds || null,
-                                hasMediaKey: Boolean(targetSticker.audioMessage.mediaKey),
-                                hasDirectPath: Boolean(targetSticker.audioMessage.directPath),
-                                hasUrl: Boolean(targetSticker.audioMessage.url)
-                            });
                             registrarSoundStickerEntrante(null, targetSticker);
                         }
                     }
-                } catch (err) {
-                    console.warn('[SoundSticker Debug] Error inspeccionando wire bytes:', err.message);
+                } catch {
+                    // Nunca interrumpir la decodificación de mensajes
                 }
             }
 

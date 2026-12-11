@@ -6,6 +6,7 @@
   "scripts": {
     "start": "node --env-file=.env index.js",
     "postinstall": "node baileys-patch/patch-baileys.mjs",
+    "diag:sesiones": "node -e \"import('node:sqlite').then(({DatabaseSync})=>{const db=new DatabaseSync('sesion_whatsapp.db',{readOnly:true});console.log('Resumen por categoría:',db.prepare('SELECT category, COUNT(*) as total FROM auth_keys GROUP BY category').all());console.log('Sesiones con dispositivo secundario (:1 / .1):',db.prepare(\\\"SELECT category, key_id FROM auth_keys WHERE category IN ('session','sender-key','device-list') AND (key_id LIKE '%:%' OR key_id LIKE '%.%') LIMIT 50\\\").all());db.close();});\"",
     "limpiar": "node -e \"import('node:sqlite').then(({DatabaseSync})=>{const db=new DatabaseSync('sesion_whatsapp.db');db.exec(\\\"DELETE FROM auth_keys WHERE category IN ('session','sender-key','sender-key-memory'); VACUUM;\\\");db.close();console.log('Sesiones Signal limpiadas sin perder el pareo.');});\""
   },
   "dependencies": {

@@ -479,12 +479,11 @@ async function startNeeko() {
                 const msgId = msg?.key?.id;
                 try {
                     if (!msg || !msgId) continue;
-                    if (msg.messageStubType) continue;
 
                     const chatId = msg.key?.remoteJid;
                     if (!chatId || chatId === 'status@broadcast') continue;
 
-                    // Cachear pares LID <-> PN de mensajes entrantes cuando Baileys los provee
+                    // Cachear pares LID <-> PN de mensajes entrantes incluso si llegan como stub
                     if (msg.key?.participant && msg.key?.participantAlt) {
                         registrarMapeoLidPn(msg.key.participant, msg.key.participantAlt);
                     }
@@ -492,7 +491,7 @@ async function startNeeko() {
                         registrarMapeoLidPn(msg.key.remoteJid, msg.key.remoteJidAlt);
                     }
 
-                    if (!msg.message) {
+                    if (msg.messageStubType || !msg.message) {
                         diagMensajeSinCuerpo(chatId, msg);
                         continue;
                     }
@@ -568,6 +567,8 @@ async function startNeeko() {
                     if (!claimMessageForProcessing(msgId, chatId)) continue;
 
                     const timeNow = Date.now();
+                    const senderLog = msg.key?.participant || chatId;
+                    diag(`Entrante OK | chat=${chatId} | sender=${senderLog} | alt=${msg.key?.participantAlt || msg.key?.remoteJidAlt || 'N/A'} | id=${msgId}`);
                     console.log(`Mensaje en ${chatId}: ${rawText}`);
 
                     processCmd({
