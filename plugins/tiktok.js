@@ -9,13 +9,19 @@ import {
     actualizarPresenciaSegura
 } from '#core/response.js';
 import { asegurarVideoCompatibleWhatsApp } from '#core/videoNormalize.js';
-import { ejecutarEnColaDescarga, ColaDescargasLlenaError } from '#core/downloadQueue.js';
+import { ejecutarEnColaDescarga } from '#core/downloadQueue.js';
+import {
+    descargarImagenBuffer,
+    enviarAlbumImagenes,
+    manejarErrorDescarga
+} from '#core/downloadErrors.js';
 
 const execFileAsync = promisify(execFile);
 
 const MAX_DURATION_SEC = 120; // 2 minutos
 const MAX_SIZE_BYTES = 25 * 1024 * 1024; // ~25 MB
 const MAX_SIZE_MB = Math.floor(MAX_SIZE_BYTES / (1024 * 1024));
+const MAX_IMAGES = 5;
 const TEMP_DIR = path.join(os.tmpdir(), 'neeko-ytdlp');
 
 function extraerUrl(texto) {
@@ -40,14 +46,15 @@ function esCarruselFotoTiktok(urlStr) {
 async function resolverUrlFinal(urlStr) {
     try {
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 8000);
+        const timer = setTimeout(() => controller.abort(), 12_000);
 
         const res = await fetch(urlStr, {
             method: 'GET',
             redirect: 'follow',
             signal: controller.signal,
             headers: {
-                'User-Agent': 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36'
+                'User-Agent':
+                    'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36'
             }
         });
 
@@ -58,12 +65,46 @@ async function resolverUrlFinal(urlStr) {
     }
 }
 
+async function obtenerCarruselTiktok(urlObjetivo) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15_000);
+
+    try {
+        const apiUrl = `https://www.tikwm.com/api/?url=${encodeURIComponent(urlObjetivo)}`;
+        const res = await fetch(apiUrl, {
+            signal: controller.signal,
+            headers: {
+                'User-Agent': 'Mozilla/5.0 (compatible; NeekoBot/1.0)',
+                Accept: 'application/json'
+            }
+        });
+
+        if (!res.ok) return null;
+        const json = await res.json();
+        const data = json?.data;
+
+        if (!data || !Array.isArray(data.images) || data.images.length === 0) {
+            return null;
+        }
+
+        return {
+            imagenes: data.images.filter((u) => typeof u === 'string' && u.startsWith('http')),
+            titulo: (data.title || 'Carrusel de TikTok').trim()
+        };
+    } catch {
+        return null;
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
 export const tiktokCmd = {
     name: 'dl',
     triggers: ['!tik', '!tt'],
     cooldown: 10 * 1000,
     onlyAuthorized: false,
     onlyGroup: false,
+    onlyPrivate: false,
 
     async execute(ctx) {
         const { sock, msg, chatId, rawText } = ctx;
@@ -85,23 +126,50 @@ export const tiktokCmd = {
 
         try {
             await marcarLeidoSeguro(sock, msg);
+            await actualizarPresenciaSegura(sock, chatId, 'composing');
 
+            urlObjetivo = await resolverUrlFinal(urlInicial);
+
+            // 1. Carrusel de fotos de TikTok (ligero, sin ffmpeg)
+            if (esCarruselFotoTiktok(urlObjetivo)) {
+                const carrusel = await obtenerCarruselTiktok(urlObjetivo);
+                if (!carrusel || carrusel.imagenes.length === 0) {
+                    const err = new Error('No se pudieron extraer las fotos del carrusel');
+                    err.neekoTipo = 'sin_media';
+                    err.neekoMensaje =
+                        '¡Mmm! Ese carrusel de fotos de TikTok no se dejó leer o es privado, así que Neeko no pudo bajar las imágenes.';
+                    throw err;
+                }
+
+                const seleccion = carrusel.imagenes.slice(0, MAX_IMAGES);
+                const descargadas = [];
+                for (const imgUrl of seleccion) {
+                    const imgData = await descargarImagenBuffer(imgUrl);
+                    if (imgData) descargadas.push(imgData);
+                }
+
+                if (descargadas.length === 0) {
+                    const err = new Error('Fallo descargando imágenes de TikTok');
+                    err.neekoTipo = 'red';
+                    err.neekoMensaje =
+                        'Neeko encontró el carrusel, pero no logró descargar las imágenes. Intenta de nuevo en un ratito.';
+                    throw err;
+                }
+
+                const notaExtra =
+                    carrusel.imagenes.length > MAX_IMAGES
+                        ? `\n\n_Nota: Este carrusel tiene ${carrusel.imagenes.length} imágenes; Neeko envió las primeras ${MAX_IMAGES}._`
+                        : '';
+                const caption = `${carrusel.titulo.slice(0, 900)}${notaExtra}`;
+
+                await actualizarPresenciaSegura(sock, chatId, 'paused');
+                await enviarAlbumImagenes(sock, chatId, msg, descargadas, caption);
+                return;
+            }
+
+            // 2. Video de TikTok en cola global
             await ejecutarEnColaDescarga(async () => {
                 await fs.mkdir(TEMP_DIR, { recursive: true });
-                await actualizarPresenciaSegura(sock, chatId, 'composing');
-
-                urlObjetivo = await resolverUrlFinal(urlInicial);
-
-                if (esCarruselFotoTiktok(urlObjetivo)) {
-                    await actualizarPresenciaSegura(sock, chatId, 'paused');
-                    await safelyResponse(
-                        sock,
-                        msg,
-                        'Solo videos, eso es un carrusel de fotos.',
-                        true
-                    );
-                    return;
-                }
 
                 const { stdout } = await execFileAsync(
                     'yt-dlp',
@@ -110,7 +178,7 @@ export const tiktokCmd = {
                         '--no-warnings',
                         '--no-simulate',
                         '--socket-timeout',
-                        '15',
+                        '30',
                         '--max-filesize',
                         `${MAX_SIZE_MB}m`,
                         '--match-filter',
@@ -181,35 +249,10 @@ export const tiktokCmd = {
             });
         } catch (error) {
             await actualizarPresenciaSegura(sock, chatId, 'paused');
-
-            if (error instanceof ColaDescargasLlenaError) {
-                await safelyResponse(
-                    sock,
-                    msg,
-                    'Hay varias descargas en curso ahora mismo. Intenta de nuevo en unos segundos.',
-                    true
-                );
-                return;
-            }
-
-            const stderrTexto = String(error?.stderr || '');
-            if (esCarruselFotoTiktok(urlObjetivo) || esCarruselFotoTiktok(stderrTexto)) {
-                await safelyResponse(
-                    sock,
-                    msg,
-                    'Solo videos, eso es un carrusel de fotos.',
-                    true
-                );
-                return;
-            }
-
-            console.error('Error en comando tiktok:', stderrTexto.trim() || error);
-            await safelyResponse(
-                sock,
-                msg,
-                'No pude descargar ese enlace. Verifica que sea público y compatible.',
-                true
-            );
+            await manejarErrorDescarga(sock, msg, error, {
+                plataforma: 'tiktok',
+                contextoLog: 'tiktok'
+            });
         } finally {
             try {
                 const restos = await fs.readdir(TEMP_DIR);

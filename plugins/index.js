@@ -44,6 +44,7 @@ import { gelbooruCmd } from './gelbooru.js';
 import { wallhavenCmd } from './wallhaven.js';
 import { zerochanCmd } from './zerochan.js';
 import { secretariaCmd } from './secretaria.js'
+import { ytpostCmd } from './ytpost.js'
 
 import { randomCmd } from './random.js';
 
@@ -84,7 +85,8 @@ const listCmds = [
     gelbooruCmd,
     wallhavenCmd,
     zerochanCmd,
-    secretariaCmd
+    secretariaCmd,
+    ytpostCmd
 ];
 
 const cmdMap = new Map();

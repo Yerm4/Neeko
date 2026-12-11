@@ -3,39 +3,28 @@ import { promisify } from 'node:util';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import { fileURLToPath } from 'node:url';
 import {
     safelyResponse,
     marcarLeidoSeguro,
     actualizarPresenciaSegura
 } from '#core/response.js';
 import { asegurarVideoCompatibleWhatsApp } from '#core/videoNormalize.js';
-import { ejecutarEnColaDescarga, ColaDescargasLlenaError } from '#core/downloadQueue.js';
+import { ejecutarEnColaDescarga } from '#core/downloadQueue.js';
+import {
+    obtenerArgsCookies,
+    construirHeaderCookie,
+    descargarImagenBuffer,
+    enviarAlbumImagenes,
+    manejarErrorDescarga
+} from '#core/downloadErrors.js';
 
 const execFileAsync = promisify(execFile);
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
 
 const MAX_DURATION_SEC = 120; // 2 minutos
 const MAX_SIZE_BYTES = 25 * 1024 * 1024; // ~25 MB
 const MAX_SIZE_MB = Math.floor(MAX_SIZE_BYTES / (1024 * 1024));
+const MAX_IMAGES = 5;
 const TEMP_DIR = path.join(os.tmpdir(), 'neeko-ytdlp');
-
-const RUTA_COOKIES_PROYECTO = path.resolve(__dirname, '..', 'fb_cookies.txt');
-const RUTA_COOKIES_CWD = path.join(process.cwd(), 'fb_cookies.txt');
-
-async function obtenerArgsCookiesFb() {
-    for (const ruta of [RUTA_COOKIES_PROYECTO, RUTA_COOKIES_CWD]) {
-        try {
-            await fs.access(ruta);
-            return ['--cookies', ruta];
-        } catch {
-            // probar siguiente ruta
-        }
-    }
-    return [];
-}
 
 function extraerUrl(texto) {
     const match = texto.match(/https?:\/\/[^\s]+/i);
@@ -61,12 +50,87 @@ function esUrlFacebookValida(urlStr) {
     }
 }
 
+function esErrorSinVideoFb(error) {
+    const detalle = `${error?.stderr || ''} ${error?.message || ''}`.toLowerCase();
+    return (
+        detalle.includes('no video found') ||
+        detalle.includes('cannot parse data') ||
+        detalle.includes('unsupported url')
+    );
+}
+
+async function obtenerFotosPostFacebook(urlPost) {
+    const cookieHeader = await construirHeaderCookie('fb', ['facebook.com']);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15_000);
+
+    try {
+        const res = await fetch(urlPost, {
+            signal: controller.signal,
+            redirect: 'follow',
+            headers: {
+                'User-Agent':
+                    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+                Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                'Accept-Language': 'es-ES,es;q=0.9,en;q=0.8',
+                'Sec-Fetch-Mode': 'navigate',
+                ...(cookieHeader ? { Cookie: cookieHeader } : {})
+            }
+        });
+
+        if (!res.ok) return null;
+        const html = await res.text();
+
+        const candidatos = [];
+
+        // 1. Imágenes adjuntas en el JSON interno de Relay ("image":{"uri":"https:\/\/scontent..."})
+        for (const m of html.matchAll(/"image"\s*:\s*\{\s*"uri"\s*:\s*"(https:[^"]+scontent[^"]+)"/g)) {
+            const limpia = m[1].replace(/\\u0026/g, '&').replace(/\\\//g, '/');
+            candidatos.push(limpia);
+        }
+
+        // 2. Respaldo con og:image si es de scontent y no es un ícono estático
+        const ogMatch = html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i);
+        if (ogMatch?.[1] && ogMatch[1].includes('scontent')) {
+            candidatos.push(ogMatch[1].replace(/&amp;/g, '&'));
+        }
+
+        // Filtrar avatares pequeños o miniaturas de perfil
+        const filtradas = [];
+        const vistas = new Set();
+        for (const u of candidatos) {
+            if (/\/(s|p)(?:32|36|40|48|50|60|72|80)x\d+\//i.test(u)) continue;
+            if (u.includes('cp0') || u.includes('emoji.php')) continue;
+
+            const claveBase = u.split('?')[0];
+            if (vistas.has(claveBase)) continue;
+            vistas.add(claveBase);
+            filtradas.push(u);
+        }
+
+        if (filtradas.length === 0) return null;
+
+        const tituloMatch = html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i);
+        const caption = tituloMatch?.[1] ? tituloMatch[1].replace(/&amp;/g, '&').trim() : 'Imagen de Facebook';
+
+        return {
+            imagenes: filtradas,
+            caption
+        };
+    } catch {
+        return null;
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
 export const fbCmd = {
     name: 'fb',
     triggers: ['!fb', '!facebook'],
     cooldown: 10 * 1000,
     onlyAuthorized: false,
     onlyGroup: false,
+    onlyPrivate: false,
 
     async execute(ctx) {
         const { sock, msg, chatId, rawText } = ctx;
@@ -92,24 +156,56 @@ export const fbCmd = {
                 await fs.mkdir(TEMP_DIR, { recursive: true });
                 await actualizarPresenciaSegura(sock, chatId, 'composing');
 
-                const argsCookies = await obtenerArgsCookiesFb();
+                const argsCookies = await obtenerArgsCookies('fb');
+                let infoRaw = '';
 
-                const { stdout: infoRaw } = await execFileAsync(
-                    'yt-dlp',
-                    [
-                        '--no-playlist',
-                        '--no-warnings',
-                        '--socket-timeout',
-                        '30',
-                        ...argsCookies,
-                        '--print',
-                        '%(duration)s\t%(filesize,filesize_approx)s\t%(title)s',
-                        url
-                    ],
-                    { timeout: 60_000, maxBuffer: 10 * 1024 * 1024 }
-                );
+                try {
+                    const resMeta = await execFileAsync(
+                        'yt-dlp',
+                        [
+                            '--no-playlist',
+                            '--no-warnings',
+                            '--socket-timeout',
+                            '30',
+                            ...argsCookies,
+                            '--print',
+                            '%(duration)s\t%(filesize,filesize_approx)s\t%(title)s',
+                            url
+                        ],
+                        { timeout: 60_000, maxBuffer: 10 * 1024 * 1024 }
+                    );
+                    infoRaw = resMeta.stdout || '';
+                } catch (errMeta) {
+                    // Si es una publicación de fotos sin video, intentar extraer las imágenes
+                    if (esErrorSinVideoFb(errMeta)) {
+                        const packFotos = await obtenerFotosPostFacebook(url);
+                        if (packFotos && packFotos.imagenes.length > 0) {
+                            const seleccion = packFotos.imagenes.slice(0, MAX_IMAGES);
+                            const descargadas = [];
 
-                const lineaMeta = (infoRaw || '').trim().split('\n').pop() || '';
+                            for (const imgUrl of seleccion) {
+                                const imgData = await descargarImagenBuffer(imgUrl);
+                                if (imgData) descargadas.push(imgData);
+                            }
+
+                            if (descargadas.length > 0) {
+                                const notaExtra =
+                                    packFotos.imagenes.length > MAX_IMAGES
+                                        ? `\n\n_Nota: Esta publicación tiene ${packFotos.imagenes.length} imágenes; Neeko envió las primeras ${MAX_IMAGES}._`
+                                        : '';
+                                const caption = `${packFotos.caption.slice(0, 900)}${notaExtra}`;
+
+                                await actualizarPresenciaSegura(sock, chatId, 'paused');
+                                await enviarAlbumImagenes(sock, chatId, msg, descargadas, caption);
+                                return;
+                            }
+                        }
+                    }
+
+                    throw errMeta;
+                }
+
+                const lineaMeta = infoRaw.trim().split('\n').pop() || '';
                 const [durRaw = '', sizeRaw = '', tituloRaw = ''] = lineaMeta.split('\t');
 
                 const duracion = Number(durRaw);
@@ -142,7 +238,7 @@ export const fbCmd = {
                     [
                         '--no-playlist',
                         '--socket-timeout',
-                        '15',
+                        '30',
                         ...argsCookies,
                         '--max-filesize',
                         `${MAX_SIZE_MB}M`,
@@ -165,7 +261,7 @@ export const fbCmd = {
                     await safelyResponse(
                         sock,
                         msg,
-                        `No se descargó el video de Facebook (puede ser una imagen, o tener contennido sensible).`,
+                        'No se descargó el video de Facebook (puede ser una publicación privada o superar el límite de peso).',
                         true
                     );
                     return;
@@ -208,22 +304,10 @@ export const fbCmd = {
             });
         } catch (error) {
             await actualizarPresenciaSegura(sock, chatId, 'paused');
-            if (error instanceof ColaDescargasLlenaError) {
-                await safelyResponse(
-                    sock,
-                    msg,
-                    'Hay varias descargas en curso ahora mismo. Intenta de nuevo en unos segundos.',
-                    true
-                );
-                return;
-            }
-            console.error('Error en comando fb:', error?.stderr || error);
-            await safelyResponse(
-                sock,
-                msg,
-                'No pude descargar ese enlace de Facebook. Revisa que sea público y contenga un video.',
-                true
-            );
+            await manejarErrorDescarga(sock, msg, error, {
+                plataforma: 'fb',
+                contextoLog: 'fb'
+            });
         } finally {
             try {
                 const restos = await fs.readdir(TEMP_DIR);

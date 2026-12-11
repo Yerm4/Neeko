@@ -17,13 +17,19 @@ export const SETTINGS = {
         '120363411276717243@g.us',
         '120363434038522931@g.us',
         '120363412660991921@g.us',
-        "120363402028450233@g.us",
-        "120363423995100271@g.us",
-        "120363330423060336@g.us",
-        "120363322929313763@g.us",
+        '120363402028450233@g.us',
+        '120363423995100271@g.us',
+        '120363330423060336@g.us',
+        '120363322929313763@g.us',
         "120363431286337159@g.us"
     ],
     permitirChatsPrivados: true,
+    cookies: {
+        fb: 'config/cookies/fb_cookies.txt',
+        ig: 'config/cookies/ig_cookies.txt',
+        x: 'config/cookies/x_cookies.txt',
+        yt: 'config/cookies/yt_cookies.txt'
+    },
     links: {
         canal: 'https://whatsapp.com/channel/0029VbECk1EFSAt7sWsPrc1f',
         canalPostId: 100,

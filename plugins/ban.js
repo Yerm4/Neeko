@@ -38,6 +38,7 @@ export const banCmd = {
     onlyAuthorized: true,
     onlyBotAdmin: true,
     onlyGroup: true,
+    onlyPrivate: false,
 
     async execute(ctx) {
         const { sock, msg, chatId, rawText } = ctx;

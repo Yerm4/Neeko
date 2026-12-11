@@ -9,6 +9,7 @@ export const deleteCmd = {
     onlyGroup: true,
     onlyAuthorized: true,
     onlyBotAdmin: true,
+    onlyPrivate: false,
 
     async execute(ctx) {
         const { sock, msg, chatId } = ctx;

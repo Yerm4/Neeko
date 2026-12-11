@@ -196,6 +196,7 @@ export const bcvCmd = {
     cooldown: 5 * 1000,
     onlyAuthorized: false,
     onlyGroup: false,
+    onlyPrivate: false,
 
     async execute(ctx) {
         const { sock, msg } = ctx;

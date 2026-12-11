@@ -1,0 +1,395 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import {
+    proto,
+    generateWAMessage,
+    generateWAMessageFromContent
+} from '@whiskeysockets/baileys';
+import { SETTINGS } from '#config/settings.js';
+import { safelyResponse } from '#core/response.js';
+import { ColaDescargasLlenaError } from '#core/downloadQueue.js';
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const RUTAS_RESPALDO_COOKIES = {
+    fb: ['config/cookies/fb_cookies.txt', 'fb_cookies.txt'],
+    ig: ['config/cookies/ig_cookies.txt', 'ig_cookies.txt'],
+    x: ['config/cookies/x_cookies.txt', 'config/x_cookies.txt', 'x_cookies.txt'],
+    yt: ['config/cookies/yt_cookies.txt', 'yt_cookies.txt']
+};
+
+export async function resolverRutaCookies(plataforma) {
+    const configurada = SETTINGS.cookies?.[plataforma];
+    const candidatos = [
+        ...(configurada ? [configurada] : []),
+        ...(RUTAS_RESPALDO_COOKIES[plataforma] || [])
+    ];
+
+    for (const rel of [...new Set(candidatos)]) {
+        const abs = path.resolve(rel);
+        try {
+            const stat = await fs.stat(abs);
+            if (stat.isFile() && stat.size > 0) {
+                return abs;
+            }
+        } catch {
+            // Probar siguiente ruta
+        }
+    }
+
+    return null;
+}
+
+export async function obtenerArgsCookies(plataforma) {
+    const ruta = await resolverRutaCookies(plataforma);
+    return ruta ? ['--cookies', ruta] : [];
+}
+
+export async function construirHeaderCookie(plataforma, dominiosFiltro = []) {
+    const ruta = await resolverRutaCookies(plataforma);
+    if (!ruta) return '';
+
+    try {
+        const contenido = await fs.readFile(ruta, 'utf8');
+        const ahoraSec = Math.floor(Date.now() / 1000);
+        const pares = [];
+
+        for (const linea of contenido.split(/\r?\n/)) {
+            const limpia = linea.trim();
+            if (!limpia || limpia.startsWith('#')) continue;
+
+            const partes = limpia.split('\t');
+            if (partes.length < 7) continue;
+
+            const [domain, , , , expiresRaw, name, value] = partes;
+            const expires = Number(expiresRaw);
+            if (Number.isFinite(expires) && expires > 0 && expires < ahoraSec) {
+                continue;
+            }
+
+            if (dominiosFiltro.length > 0) {
+                const domNorm = domain.replace(/^\./, '').toLowerCase();
+                const coincide = dominiosFiltro.some(
+                    (d) => domNorm === d || domNorm.endsWith(`.${d}`)
+                );
+                if (!coincide) continue;
+            }
+
+            if (name && value !== undefined) {
+                pares.push(`${name}=${value}`);
+            }
+        }
+
+        return pares.join('; ');
+    } catch {
+        return '';
+    }
+}
+
+export async function descargarImagenBuffer(
+    rawUrl,
+    { headers = {}, maxBytes = 15 * 1024 * 1024, timeoutMs = 15_000 } = {}
+) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+    try {
+        const res = await fetch(rawUrl, {
+            signal: controller.signal,
+            headers: {
+                'User-Agent':
+                    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+                ...headers
+            }
+        });
+
+        if (!res.ok) return null;
+
+        const contentType = res.headers.get('content-type') || 'image/jpeg';
+        if (!contentType.startsWith('image/')) return null;
+
+        const arrayBuf = await res.arrayBuffer();
+        const buffer = Buffer.from(arrayBuf);
+        if (!buffer.length || buffer.length > maxBytes) return null;
+
+        return {
+            buffer,
+            mimetype: contentType.split(';')[0].trim()
+        };
+    } catch {
+        return null;
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+async function enviarAlbumNativo(sock, chatId, msg, descargadas, caption) {
+    if (!proto?.Message?.AlbumMessage) {
+        throw new Error('AlbumMessage no soportado en esta versión de Baileys');
+    }
+
+    const userJid = sock.neekoJid || sock.neekoLid || sock.user?.id;
+    const associationType = proto.MessageAssociation?.AssociationType?.MEDIA_ALBUM ?? 1;
+
+    const albumMsg = generateWAMessageFromContent(
+        chatId,
+        {
+            messageContextInfo: {
+                messageSecret: crypto.randomBytes(32)
+            },
+            albumMessage: {
+                expectedImageCount: descargadas.length,
+                expectedVideoCount: 0
+            }
+        },
+        { userJid, quoted: msg }
+    );
+
+    await sock.relayMessage(chatId, albumMsg.message, {
+        messageId: albumMsg.key.id
+    });
+
+    for (let i = 0; i < descargadas.length; i++) {
+        const mediaMsg = await generateWAMessage(
+            chatId,
+            {
+                image: descargadas[i].buffer,
+                mimetype: descargadas[i].mimetype,
+                ...(i === 0 ? { caption } : {})
+            },
+            {
+                userJid,
+                upload: sock.waUploadToServer,
+                options: { mediaUploadTimeoutMs: 120_000 }
+            }
+        );
+
+        mediaMsg.message.messageContextInfo = {
+            ...(mediaMsg.message.messageContextInfo || {}),
+            messageSecret: crypto.randomBytes(32),
+            messageAssociation: {
+                associationType,
+                parentMessageKey: albumMsg.key
+            }
+        };
+
+        await sock.relayMessage(chatId, mediaMsg.message, {
+            messageId: mediaMsg.key.id
+        });
+
+        if (i < descargadas.length - 1) {
+            await sleep(250);
+        }
+    }
+}
+
+export async function enviarAlbumImagenes(sock, chatId, msg, descargadas, caption) {
+    if (!descargadas?.length) return;
+
+    if (descargadas.length === 1) {
+        await sock.sendMessage(
+            chatId,
+            {
+                image: descargadas[0].buffer,
+                mimetype: descargadas[0].mimetype,
+                caption
+            },
+            {
+                quoted: msg,
+                mediaUploadTimeoutMs: 120_000
+            }
+        );
+        return;
+    }
+
+    try {
+        await enviarAlbumNativo(sock, chatId, msg, descargadas, caption);
+    } catch (albumErr) {
+        console.warn('Fallo álbum nativo, usando envío individual:', albumErr?.message);
+        for (let i = 0; i < descargadas.length; i++) {
+            await sock.sendMessage(
+                chatId,
+                {
+                    image: descargadas[i].buffer,
+                    mimetype: descargadas[i].mimetype,
+                    ...(i === 0 ? { caption } : {})
+                },
+                {
+                    ...(i === 0 ? { quoted: msg } : {}),
+                    mediaUploadTimeoutMs: 120_000
+                }
+            );
+            if (i < descargadas.length - 1) {
+                await sleep(350);
+            }
+        }
+    }
+}
+
+export function clasificarErrorDescarga(error) {
+    if (error instanceof ColaDescargasLlenaError) {
+        return {
+            tipo: 'cola_llena',
+            mensajeUsuario:
+                '¡Uff! Neeko tiene varias descargas en fila ahora mismo. Intenta de nuevo en unos segundos.'
+        };
+    }
+
+    if (error?.neekoMensaje) {
+        return {
+            tipo: error.neekoTipo || 'personalizado',
+            mensajeUsuario: error.neekoMensaje
+        };
+    }
+
+    const textoCrudo = [
+        error?.signal,
+        error?.code,
+        error?.stderr,
+        error?.message
+    ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+
+    if (
+        error?.killed ||
+        error?.signal === 'SIGTERM' ||
+        textoCrudo.includes('sigterm') ||
+        textoCrudo.includes('timed out') ||
+        textoCrudo.includes('timeout') ||
+        textoCrudo.includes('etimedout') ||
+        textoCrudo.includes('econnreset')
+    ) {
+        return {
+            tipo: 'timeout',
+            mensajeUsuario:
+                '¡Uff! El servidor tardó demasiado en responder y Neeko se cansó de esperar. Intenta de nuevo en un ratito.'
+        };
+    }
+
+    if (
+        textoCrudo.includes('429') ||
+        textoCrudo.includes('too many requests') ||
+        textoCrudo.includes('rate limit')
+    ) {
+        return {
+            tipo: 'rate_limit',
+            mensajeUsuario:
+                '¡Ay! Esa página le dijo a Neeko que está pidiendo cosas muy rápido. Déjala descansar un par de minutos.'
+        };
+    }
+
+    if (
+        textoCrudo.includes('registered users') ||
+        textoCrudo.includes('age-restricted') ||
+        textoCrudo.includes('login required') ||
+        textoCrudo.includes('sign in to confirm') ||
+        textoCrudo.includes('use --cookies') ||
+        textoCrudo.includes('authentication') ||
+        textoCrudo.includes('private') ||
+        textoCrudo.includes('not authorized') ||
+        textoCrudo.includes('401') ||
+        textoCrudo.includes('403')
+    ) {
+        return {
+            tipo: 'auth_requerida',
+            mensajeUsuario:
+                '¡Mmm! Ese enlace es privado, pide iniciar sesión o tiene restricción de edad, así que Neeko no puede entrar ahí.'
+        };
+    }
+
+    if (
+        textoCrudo.includes('no video could be found') ||
+        textoCrudo.includes('no video found') ||
+        textoCrudo.includes('there is no video in this post') ||
+        textoCrudo.includes('no video formats found')
+    ) {
+        return {
+            tipo: 'sin_media',
+            mensajeUsuario:
+                '¡Oye! Ese enlace no tiene ningún video ni imagen descargable (parece ser solo texto) y Neeko no puede guardarlo.'
+        };
+    }
+
+    if (
+        textoCrudo.includes('404') ||
+        textoCrudo.includes('not found') ||
+        textoCrudo.includes('unavailable') ||
+        textoCrudo.includes('not available') ||
+        textoCrudo.includes('does not exist') ||
+        textoCrudo.includes('has been deleted') ||
+        textoCrudo.includes('removed')
+    ) {
+        return {
+            tipo: 'no_disponible',
+            mensajeUsuario:
+                'Neeko buscó por todos lados, ¡pero ese contenido fue borrado o ya no está disponible!'
+        };
+    }
+
+    if (
+        textoCrudo.includes('not available in your country') ||
+        textoCrudo.includes('geo-restricted') ||
+        textoCrudo.includes('geo restricted')
+    ) {
+        return {
+            tipo: 'geo_bloqueo',
+            mensajeUsuario:
+                '¡Wacala! Ese contenido está bloqueado en esta región y Neeko no puede verlo.'
+        };
+    }
+
+    if (
+        textoCrudo.includes('drm') ||
+        textoCrudo.includes('live event') ||
+        textoCrudo.includes('is live')
+    ) {
+        return {
+            tipo: 'no_soportado',
+            mensajeUsuario:
+                'Ese enlace es una transmisión en vivo o está protegido, así que Neeko no puede descargarlo.'
+        };
+    }
+
+    if (textoCrudo.includes('unable to download webpage') || textoCrudo.includes('enotfound')) {
+        return {
+            tipo: 'red',
+            mensajeUsuario:
+                '¡Ups! Se perdió la conexión con esa página y Neeko no alcanzó a descargar nada. Intenta otra vez.'
+        };
+    }
+
+    return {
+        tipo: 'desconocido',
+        mensajeUsuario:
+            '¡Ups! Algo se enredó en el camino y Neeko no pudo descargar ese enlace. Revisa que sea público y válido.'
+    };
+}
+
+export async function manejarErrorDescarga(
+    sock,
+    msg,
+    error,
+    { plataforma = 'desconocida', contextoLog = 'descarga' } = {}
+) {
+    const clasificado = clasificarErrorDescarga(error);
+
+    if (clasificado.tipo !== 'cola_llena') {
+        const detalleLog =
+            String(error?.stderr || '').trim() ||
+            (error?.signal ? `Proceso terminado por señal ${error.signal}` : '') ||
+            error?.message ||
+            error;
+        console.error(`Error en comando ${contextoLog} [${clasificado.tipo}]:`, detalleLog);
+
+        if (clasificado.tipo === 'auth_requerida') {
+            console.warn(
+                `[Cookies ${plataforma.toUpperCase()}] Posible sesión vencida o faltante en config/cookies/.`
+            );
+        }
+    }
+
+    await safelyResponse(sock, msg, clasificado.mensajeUsuario, true);
+}

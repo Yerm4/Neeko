@@ -8,7 +8,8 @@ import {
     marcarLeidoSeguro,
     actualizarPresenciaSegura
 } from '#core/response.js';
-import { ejecutarEnColaDescarga, ColaDescargasLlenaError } from '#core/downloadQueue.js';
+import { ejecutarEnColaDescarga } from '#core/downloadQueue.js';
+import { obtenerArgsCookies, manejarErrorDescarga } from '#core/downloadErrors.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -27,7 +28,7 @@ function esUrlYoutubeValida(urlStr) {
         const parsed = new URL(urlStr);
         if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
 
-        const host = parsed.hostname.replace(/^www\.|^m\./i, '').toLowerCase();
+        const host = parsed.hostname.replace(/^www\.|^m\.|^music\./i, '').toLowerCase();
         if (host === 'youtu.be') {
             return Boolean(parsed.pathname.replace(/^\/+/, '').split('/')[0]);
         }
@@ -44,11 +45,13 @@ function esUrlYoutubeValida(urlStr) {
 }
 
 function sanitizarNombreArchivo(nombre) {
-    return (nombre || 'audio')
-        .replace(/[<>:"/\\|?*\x00-\x1F]/g, '')
-        .replace(/\s+/g, ' ')
-        .trim()
-        .slice(0, 80) || 'audio';
+    return (
+        (nombre || 'audio')
+            .replace(/[<>:"/\\|?*\x00-\x1F]/g, '')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 80) || 'audio'
+    );
 }
 
 export const ytmp3Cmd = {
@@ -57,6 +60,7 @@ export const ytmp3Cmd = {
     cooldown: 10 * 1000,
     onlyAuthorized: false,
     onlyGroup: false,
+    onlyPrivate: false,
 
     async execute(ctx) {
         const { sock, msg, chatId, rawText } = ctx;
@@ -82,18 +86,21 @@ export const ytmp3Cmd = {
                 await fs.mkdir(TEMP_DIR, { recursive: true });
                 await actualizarPresenciaSegura(sock, chatId, 'composing');
 
+                const argsCookies = await obtenerArgsCookies('yt');
+
                 const { stdout: infoRaw } = await execFileAsync(
                     'yt-dlp',
                     [
                         '--no-playlist',
                         '--no-warnings',
                         '--socket-timeout',
-                        '15',
+                        '30',
+                        ...argsCookies,
                         '--print',
                         '%(duration)s\t%(title)s',
                         url
                     ],
-                    { timeout: 25_000, maxBuffer: 10 * 1024 * 1024 }
+                    { timeout: 60_000, maxBuffer: 10 * 1024 * 1024 }
                 );
 
                 const lineaMeta = (infoRaw || '').trim().split('\n').pop() || '';
@@ -116,7 +123,8 @@ export const ytmp3Cmd = {
                     [
                         '--no-playlist',
                         '--socket-timeout',
-                        '15',
+                        '30',
+                        ...argsCookies,
                         '-f',
                         'bestaudio/best',
                         '-x',
@@ -139,7 +147,7 @@ export const ytmp3Cmd = {
                     await safelyResponse(
                         sock,
                         msg,
-                        'No se pudo generar el archivo MP3. Verifica que `ffmpeg` esté instalado en Termux.',
+                        '¡Ups! No se pudo generar el archivo MP3. Revisa que `ffmpeg` esté funcionando en el servidor.',
                         true
                     );
                     return;
@@ -180,22 +188,10 @@ export const ytmp3Cmd = {
             });
         } catch (error) {
             await actualizarPresenciaSegura(sock, chatId, 'paused');
-            if (error instanceof ColaDescargasLlenaError) {
-                await safelyResponse(
-                    sock,
-                    msg,
-                    'Hay varias descargas en curso ahora mismo. Intenta de nuevo en unos segundos.',
-                    true
-                );
-                return;
-            }
-            console.error('Error en comando ytmp3:', error?.stderr || error);
-            await safelyResponse(
-                sock,
-                msg,
-                'No pude descargar ese audio. Revisa que el enlace sea público y válido.',
-                true
-            );
+            await manejarErrorDescarga(sock, msg, error, {
+                plataforma: 'yt',
+                contextoLog: 'ytmp3'
+            });
         } finally {
             try {
                 const restos = await fs.readdir(TEMP_DIR);

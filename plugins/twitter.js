@@ -1,21 +1,21 @@
-import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import {
-    proto,
-    generateWAMessage,
-    generateWAMessageFromContent
-} from '@whiskeysockets/baileys';
-import {
     safelyResponse,
     marcarLeidoSeguro,
     actualizarPresenciaSegura
 } from '#core/response.js';
 import { asegurarVideoCompatibleWhatsApp } from '#core/videoNormalize.js';
-import { ejecutarEnColaDescarga, ColaDescargasLlenaError } from '#core/downloadQueue.js';
+import { ejecutarEnColaDescarga } from '#core/downloadQueue.js';
+import {
+    obtenerArgsCookies,
+    descargarImagenBuffer,
+    enviarAlbumImagenes,
+    manejarErrorDescarga
+} from '#core/downloadErrors.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -23,11 +23,7 @@ const MAX_DURATION_SEC = 150; // 2.5 minutos
 const MAX_SIZE_BYTES = 25 * 1024 * 1024; // ~25 MB
 const MAX_SIZE_MB = Math.floor(MAX_SIZE_BYTES / (1024 * 1024));
 const MAX_IMAGES = 5;
-const MAX_IMAGE_BYTES = 15 * 1024 * 1024; // 15 MB por imagen
 const TEMP_DIR = path.join(os.tmpdir(), 'neeko-ytdlp');
-const COOKIES_PATH = path.resolve('config/x_cookies.txt');
-
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function extraerUrl(texto) {
     const match = texto.match(/https?:\/\/[^\s]+/i);
@@ -54,15 +50,6 @@ function analizarUrlX(urlStr) {
     }
 }
 
-async function obtenerArgsCookies() {
-    try {
-        await fs.access(COOKIES_PATH);
-        return ['--cookies', COOKIES_PATH];
-    } catch {
-        return [];
-    }
-}
-
 function limpiarTextoTweet(texto) {
     if (!texto || typeof texto !== 'string') return '';
     return texto.replace(/https?:\/\/t\.co\/\w+/gi, '').trim();
@@ -81,7 +68,7 @@ function optimizarUrlImagenTwitter(rawUrl) {
     return rawUrl;
 }
 
-async function fetchJsonConTimeout(url, timeoutMs = 8000) {
+async function fetchJsonConTimeout(url, timeoutMs = 10_000) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
@@ -101,11 +88,15 @@ async function fetchJsonConTimeout(url, timeoutMs = 8000) {
     }
 }
 
-async function obtenerImagenesTweet(tweetId) {
+async function inspeccionarTweet(tweetId) {
     const fxData = await fetchJsonConTimeout(`https://api.fxtwitter.com/status/${tweetId}`);
     const tweet = fxData?.tweet;
 
     if (tweet) {
+        const videosPrincipales = tweet.media?.videos?.length || 0;
+        const videosCitados = tweet.quote?.media?.videos?.length || 0;
+        const totalVideos = videosPrincipales > 0 ? videosPrincipales : videosCitados;
+
         const fotosPrincipales = (tweet.media?.photos || [])
             .map((p) => p?.url)
             .filter(Boolean);
@@ -113,12 +104,13 @@ async function obtenerImagenesTweet(tweetId) {
         if (fotosPrincipales.length > 0) {
             return {
                 imagenes: fotosPrincipales.slice(0, MAX_IMAGES),
+                totalImagenes: fotosPrincipales.length,
+                totalVideos,
                 texto: limpiarTextoTweet(tweet.text)
             };
         }
 
-        const tieneVideoPrincipal = Boolean(tweet.media?.videos?.length);
-        if (!tieneVideoPrincipal && tweet.quote) {
+        if (!videosPrincipales && tweet.quote) {
             const fotosCitadas = (tweet.quote.media?.photos || [])
                 .map((p) => p?.url)
                 .filter(Boolean);
@@ -128,12 +120,19 @@ async function obtenerImagenesTweet(tweetId) {
                 const textoCitado = limpiarTextoTweet(tweet.quote.text);
                 return {
                     imagenes: fotosCitadas.slice(0, MAX_IMAGES),
+                    totalImagenes: fotosCitadas.length,
+                    totalVideos: 0,
                     texto: textoPrincipal || textoCitado
                 };
             }
         }
 
-        return null;
+        return {
+            imagenes: [],
+            totalImagenes: 0,
+            totalVideos,
+            texto: limpiarTextoTweet(tweet.text)
+        };
     }
 
     const token = ((Number(tweetId) / 1e15) * Math.PI).toString(36).replace(/(0+|\.)/g, '');
@@ -141,25 +140,34 @@ async function obtenerImagenesTweet(tweetId) {
         `https://cdn.syndication.twimg.com/tweet-result?id=${tweetId}&token=${token}`
     );
 
-    if (!synData) return null;
+    if (!synData) {
+        return { imagenes: [], totalImagenes: 0, totalVideos: 0, texto: '' };
+    }
 
-    const fotosSyn = (synData.mediaDetails || [])
+    const mediaPrincipal = synData.mediaDetails || [];
+    const videosSyn = mediaPrincipal.filter(
+        (m) => m?.type === 'video' || m?.type === 'animated_gif'
+    );
+    const fotosSyn = mediaPrincipal
         .filter((m) => m?.type === 'photo' && m?.media_url_https)
         .map((m) => m.media_url_https);
 
     if (fotosSyn.length > 0) {
         return {
             imagenes: fotosSyn.slice(0, MAX_IMAGES),
+            totalImagenes: fotosSyn.length,
+            totalVideos: videosSyn.length,
             texto: limpiarTextoTweet(synData.text)
         };
     }
 
-    const tieneVideoSyn = (synData.mediaDetails || []).some(
+    const mediaCitada = synData.quoted_tweet?.mediaDetails || [];
+    const videosCitadosSyn = mediaCitada.filter(
         (m) => m?.type === 'video' || m?.type === 'animated_gif'
     );
 
-    if (!tieneVideoSyn && synData.quoted_tweet) {
-        const fotosCitadasSyn = (synData.quoted_tweet.mediaDetails || [])
+    if (videosSyn.length === 0 && synData.quoted_tweet) {
+        const fotosCitadasSyn = mediaCitada
             .filter((m) => m?.type === 'photo' && m?.media_url_https)
             .map((m) => m.media_url_https);
 
@@ -168,108 +176,33 @@ async function obtenerImagenesTweet(tweetId) {
             const textoCitado = limpiarTextoTweet(synData.quoted_tweet.text);
             return {
                 imagenes: fotosCitadasSyn.slice(0, MAX_IMAGES),
+                totalImagenes: fotosCitadasSyn.length,
+                totalVideos: 0,
                 texto: textoPrincipal || textoCitado
             };
         }
     }
 
-    return null;
+    return {
+        imagenes: [],
+        totalImagenes: 0,
+        totalVideos: videosSyn.length || videosCitadosSyn.length,
+        texto: limpiarTextoTweet(synData.text)
+    };
 }
 
-async function descargarImagenBuffer(rawUrl) {
+async function descargarFotoTwitter(rawUrl) {
     const candidatos = [...new Set([optimizarUrlImagenTwitter(rawUrl), rawUrl])];
-
     for (const url of candidatos) {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 15_000);
-        try {
-            const res = await fetch(url, {
-                signal: controller.signal,
-                headers: {
-                    'User-Agent': 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36'
-                }
-            });
-            if (!res.ok) continue;
-
-            const contentType = res.headers.get('content-type') || 'image/jpeg';
-            if (!contentType.startsWith('image/')) continue;
-
-            const arrayBuf = await res.arrayBuffer();
-            const buffer = Buffer.from(arrayBuf);
-            if (!buffer.length || buffer.length > MAX_IMAGE_BYTES) continue;
-
-            return {
-                buffer,
-                mimetype: contentType.split(';')[0].trim()
-            };
-        } catch {
-            // probar siguiente variante
-        } finally {
-            clearTimeout(timer);
-        }
-    }
-
-    return null;
-}
-
-async function enviarAlbumNativo(sock, chatId, msg, descargadas, caption) {
-    if (!proto?.Message?.AlbumMessage) {
-        throw new Error('AlbumMessage no soportado en esta versión de Baileys');
-    }
-
-    const userJid = sock.neekoJid || sock.neekoLid || sock.user?.id;
-    const associationType = proto.MessageAssociation?.AssociationType?.MEDIA_ALBUM ?? 1;
-
-    const albumMsg = generateWAMessageFromContent(
-        chatId,
-        {
-            messageContextInfo: {
-                messageSecret: crypto.randomBytes(32)
-            },
-            albumMessage: {
-                expectedImageCount: descargadas.length,
-                expectedVideoCount: 0
+        const imgData = await descargarImagenBuffer(url, {
+            headers: {
+                'User-Agent':
+                    'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36'
             }
-        },
-        { userJid, quoted: msg }
-    );
-
-    await sock.relayMessage(chatId, albumMsg.message, {
-        messageId: albumMsg.key.id
-    });
-
-    for (let i = 0; i < descargadas.length; i++) {
-        const mediaMsg = await generateWAMessage(
-            chatId,
-            {
-                image: descargadas[i].buffer,
-                mimetype: descargadas[i].mimetype,
-                ...(i === 0 ? { caption } : {})
-            },
-            {
-                userJid,
-                upload: sock.waUploadToServer,
-                options: { mediaUploadTimeoutMs: 120_000 }
-            }
-        );
-
-        mediaMsg.message.messageContextInfo = {
-            ...(mediaMsg.message.messageContextInfo || {}),
-            messageSecret: crypto.randomBytes(32),
-            messageAssociation: {
-                associationType,
-                parentMessageKey: albumMsg.key
-            }
-        };
-
-        await sock.relayMessage(chatId, mediaMsg.message, {
-            messageId: mediaMsg.key.id
         });
-
-        if (i < descargadas.length - 1) {
-            await sleep(250);
-        }
+        if (imgData) return imgData;
     }
+    return null;
 }
 
 export const twitterCmd = {
@@ -278,6 +211,7 @@ export const twitterCmd = {
     cooldown: 10 * 1000,
     onlyAuthorized: false,
     onlyGroup: false,
+    onlyPrivate: false,
 
     async execute(ctx) {
         const { sock, msg, chatId, rawText } = ctx;
@@ -302,65 +236,33 @@ export const twitterCmd = {
             await marcarLeidoSeguro(sock, msg);
             await actualizarPresenciaSegura(sock, chatId, 'composing');
 
-            // 1. Fotos: ligeras y sin ffmpeg, salen directo sin ocupar la cola pesada
-            const packImagenes = await obtenerImagenesTweet(tweetId);
-            if (packImagenes && packImagenes.imagenes.length > 0) {
+            const metaTweet = await inspeccionarTweet(tweetId);
+
+            // 1. Fotos: ligeras y sin ffmpeg, salen directo en álbum
+            if (metaTweet.imagenes.length > 0) {
                 const descargadas = [];
-                for (const imgUrl of packImagenes.imagenes) {
-                    const imgData = await descargarImagenBuffer(imgUrl);
+                for (const imgUrl of metaTweet.imagenes) {
+                    const imgData = await descargarFotoTwitter(imgUrl);
                     if (imgData) descargadas.push(imgData);
                 }
 
                 if (descargadas.length > 0) {
-                    const caption = (packImagenes.texto || 'Imagen de X').slice(0, 1000);
+                    const notaExtra =
+                        metaTweet.totalImagenes > MAX_IMAGES
+                            ? `\n\n_Nota: Este tweet tiene ${metaTweet.totalImagenes} imágenes; Neeko envió las primeras ${MAX_IMAGES}._`
+                            : '';
+                    const caption = `${(metaTweet.texto || 'Imagen de X').slice(0, 900)}${notaExtra}`;
+
                     await actualizarPresenciaSegura(sock, chatId, 'paused');
-
-                    if (descargadas.length === 1) {
-                        await sock.sendMessage(
-                            chatId,
-                            {
-                                image: descargadas[0].buffer,
-                                mimetype: descargadas[0].mimetype,
-                                caption
-                            },
-                            {
-                                quoted: msg,
-                                mediaUploadTimeoutMs: 120_000
-                            }
-                        );
-                        return;
-                    }
-
-                    try {
-                        await enviarAlbumNativo(sock, chatId, msg, descargadas, caption);
-                    } catch (albumErr) {
-                        console.warn('Fallo álbum nativo, usando envío individual:', albumErr?.message);
-                        for (let i = 0; i < descargadas.length; i++) {
-                            await sock.sendMessage(
-                                chatId,
-                                {
-                                    image: descargadas[i].buffer,
-                                    mimetype: descargadas[i].mimetype,
-                                    ...(i === 0 ? { caption } : {})
-                                },
-                                {
-                                    ...(i === 0 ? { quoted: msg } : {}),
-                                    mediaUploadTimeoutMs: 120_000
-                                }
-                            );
-                            if (i < descargadas.length - 1) {
-                                await sleep(350);
-                            }
-                        }
-                    }
+                    await enviarAlbumImagenes(sock, chatId, msg, descargadas, caption);
                     return;
                 }
             }
 
-            // 2. Video o GIF: entra en la cola global y se sube por stream desde disco
+            // 2. Video o GIF: entra en la cola global
             await ejecutarEnColaDescarga(async () => {
                 await fs.mkdir(TEMP_DIR, { recursive: true });
-                const cookiesArgs = await obtenerArgsCookies();
+                const cookiesArgs = await obtenerArgsCookies('x');
 
                 const { stdout: infoRaw } = await execFileAsync(
                     'yt-dlp',
@@ -368,11 +270,11 @@ export const twitterCmd = {
                         ...cookiesArgs,
                         '--playlist-items', '1',
                         '--no-warnings',
-                        '--socket-timeout', '15',
+                        '--socket-timeout', '30',
                         '--print', '%(duration)s\t%(filesize,filesize_approx)s\t%(title)s',
                         url
                     ],
-                    { timeout: 25_000, maxBuffer: 10 * 1024 * 1024 }
+                    { timeout: 60_000, maxBuffer: 10 * 1024 * 1024 }
                 );
 
                 const lineaMeta = (infoRaw || '').trim().split('\n').pop() || '';
@@ -408,7 +310,7 @@ export const twitterCmd = {
                     [
                         ...cookiesArgs,
                         '--playlist-items', '1',
-                        '--socket-timeout', '15',
+                        '--socket-timeout', '30',
                         '--max-filesize', `${MAX_SIZE_MB}M`,
                         '-f', 'bestvideo[height<=720][vcodec^=avc]+bestaudio[acodec^=mp4a]/best[height<=720][vcodec^=avc][acodec^=mp4a]/bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best[height<=720]/best',
                         '--merge-output-format', 'mp4',
@@ -468,7 +370,18 @@ export const twitterCmd = {
                     return;
                 }
 
-                const titulo = (tituloRaw && tituloRaw !== 'NA' ? tituloRaw : esGif ? 'GIF de X' : 'Video de X').slice(0, 120);
+                const tituloBase = (
+                    tituloRaw && tituloRaw !== 'NA'
+                        ? tituloRaw
+                        : esGif
+                          ? 'GIF de X'
+                          : 'Video de X'
+                ).slice(0, 120);
+
+                const avisoMultiVideo =
+                    metaTweet.totalVideos > 1
+                        ? `\n\n_Nota: Este tweet tiene ${metaTweet.totalVideos} videos/GIFs; Neeko solo puede descargar el primero._`
+                        : '';
 
                 await actualizarPresenciaSegura(sock, chatId, 'paused');
                 await sock.sendMessage(
@@ -477,7 +390,7 @@ export const twitterCmd = {
                         video: { url: rutaNormalizada },
                         mimetype: 'video/mp4',
                         gifPlayback: esGif,
-                        caption: titulo
+                        caption: `${tituloBase}${avisoMultiVideo}`
                     },
                     {
                         quoted: msg,
@@ -487,22 +400,10 @@ export const twitterCmd = {
             });
         } catch (error) {
             await actualizarPresenciaSegura(sock, chatId, 'paused');
-            if (error instanceof ColaDescargasLlenaError) {
-                await safelyResponse(
-                    sock,
-                    msg,
-                    'Hay varias descargas en curso ahora mismo. Intenta de nuevo en unos segundos.',
-                    true
-                );
-                return;
-            }
-            console.error('Error en comando x:', error?.stderr || error);
-            await safelyResponse(
-                sock,
-                msg,
-                'No pude descargar ese contenido de X. Verifica que el post sea público y contenga imagen, video o GIF.',
-                true
-            );
+            await manejarErrorDescarga(sock, msg, error, {
+                plataforma: 'x',
+                contextoLog: 'x'
+            });
         } finally {
             try {
                 const restos = await fs.readdir(TEMP_DIR);

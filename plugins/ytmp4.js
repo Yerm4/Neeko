@@ -9,7 +9,8 @@ import {
     actualizarPresenciaSegura
 } from '#core/response.js';
 import { asegurarVideoCompatibleWhatsApp } from '#core/videoNormalize.js';
-import { ejecutarEnColaDescarga, ColaDescargasLlenaError } from '#core/downloadQueue.js';
+import { ejecutarEnColaDescarga } from '#core/downloadQueue.js';
+import { obtenerArgsCookies, manejarErrorDescarga } from '#core/downloadErrors.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -50,6 +51,7 @@ export const ytmp4Cmd = {
     cooldown: 10 * 1000,
     onlyAuthorized: false,
     onlyGroup: false,
+    onlyPrivate: false,
 
     async execute(ctx) {
         const { sock, msg, chatId, rawText } = ctx;
@@ -75,18 +77,21 @@ export const ytmp4Cmd = {
                 await fs.mkdir(TEMP_DIR, { recursive: true });
                 await actualizarPresenciaSegura(sock, chatId, 'composing');
 
+                const argsCookies = await obtenerArgsCookies('yt');
+
                 const { stdout: infoRaw } = await execFileAsync(
                     'yt-dlp',
                     [
                         '--no-playlist',
                         '--no-warnings',
                         '--socket-timeout',
-                        '15',
+                        '30',
+                        ...argsCookies,
                         '--print',
                         '%(duration)s\t%(filesize,filesize_approx)s\t%(title)s',
                         url
                     ],
-                    { timeout: 25_000, maxBuffer: 10 * 1024 * 1024 }
+                    { timeout: 60_000, maxBuffer: 10 * 1024 * 1024 }
                 );
 
                 const lineaMeta = (infoRaw || '').trim().split('\n').pop() || '';
@@ -122,7 +127,8 @@ export const ytmp4Cmd = {
                     [
                         '--no-playlist',
                         '--socket-timeout',
-                        '15',
+                        '30',
+                        ...argsCookies,
                         '--max-filesize',
                         `${MAX_SIZE_MB}M`,
                         '-f',
@@ -187,22 +193,10 @@ export const ytmp4Cmd = {
             });
         } catch (error) {
             await actualizarPresenciaSegura(sock, chatId, 'paused');
-            if (error instanceof ColaDescargasLlenaError) {
-                await safelyResponse(
-                    sock,
-                    msg,
-                    'Hay varias descargas en curso ahora mismo. Intenta de nuevo en unos segundos.',
-                    true
-                );
-                return;
-            }
-            console.error('Error en comando ytmp4:', error?.stderr || error);
-            await safelyResponse(
-                sock,
-                msg,
-                'No pude descargar ese video. Revisa que sea público y que `yt-dlp` esté actualizado.',
-                true
-            );
+            await manejarErrorDescarga(sock, msg, error, {
+                plataforma: 'yt',
+                contextoLog: 'ytmp4'
+            });
         } finally {
             try {
                 const restos = await fs.readdir(TEMP_DIR);

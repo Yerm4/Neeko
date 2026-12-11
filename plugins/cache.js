@@ -7,6 +7,8 @@ export const cacheCmd = {
     cooldown: 45 * 1000,
     onlyAuthorized: false,
     onlyGroup: true,
+    onlyPrivate: false,
+    
     async execute(ctx) {
         const { sock, msg, chatId } = ctx;
 

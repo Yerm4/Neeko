@@ -3,59 +3,172 @@ import { promisify } from 'node:util';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import { fileURLToPath } from 'node:url';
 import {
     safelyResponse,
     marcarLeidoSeguro,
     actualizarPresenciaSegura
 } from '#core/response.js';
 import { asegurarVideoCompatibleWhatsApp } from '#core/videoNormalize.js';
-import { ejecutarEnColaDescarga, ColaDescargasLlenaError } from '#core/downloadQueue.js';
+import { ejecutarEnColaDescarga } from '#core/downloadQueue.js';
+import {
+    obtenerArgsCookies,
+    construirHeaderCookie,
+    descargarImagenBuffer,
+    enviarAlbumImagenes,
+    manejarErrorDescarga
+} from '#core/downloadErrors.js';
 
 const execFileAsync = promisify(execFile);
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
 
 const MAX_DURATION_SEC = 120; // 2 minutos
 const MAX_SIZE_BYTES = 25 * 1024 * 1024; // ~25 MB
 const MAX_SIZE_MB = Math.floor(MAX_SIZE_BYTES / (1024 * 1024));
+const MAX_IMAGES = 5;
 const TEMP_DIR = path.join(os.tmpdir(), 'neeko-ytdlp');
-
-const RUTA_COOKIES_PROYECTO = path.resolve(__dirname, '..', 'ig_cookies.txt');
-const RUTA_COOKIES_CWD = path.join(process.cwd(), 'ig_cookies.txt');
-
-async function obtenerArgsCookiesIg() {
-    for (const ruta of [RUTA_COOKIES_PROYECTO, RUTA_COOKIES_CWD]) {
-        try {
-            await fs.access(ruta);
-            return ['--cookies', ruta];
-        } catch {
-            // probar siguiente ruta
-        }
-    }
-    return [];
-}
 
 function extraerUrl(texto) {
     const match = texto.match(/https?:\/\/[^\s]+/i);
     return match ? match[0].replace(/[)>.,]+$/, '') : null;
 }
 
-function esUrlInstagramValida(urlStr) {
+function analizarUrlInstagram(urlStr) {
     try {
         const parsed = new URL(urlStr);
-        if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+        if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
 
         const host = parsed.hostname.replace(/^www\.|^m\./i, '').toLowerCase();
         if (host !== 'instagram.com' && !host.endsWith('.instagram.com')) {
-            return false;
+            return null;
         }
 
-        return /^\/(reel|reels|p|tv|share\/(reel|p))\/[^/?#]+/i.test(parsed.pathname);
+        const match = parsed.pathname.match(/^\/(?:reel|reels|p|tv|share\/(?:reel|p))\/([^/?#]+)/i);
+        if (!match) return null;
+
+        return {
+            url: urlStr,
+            shortcode: match[1]
+        };
     } catch {
-        return false;
+        return null;
     }
+}
+
+function esErrorSinVideoIg(error) {
+    const detalle = `${error?.stderr || ''} ${error?.message || ''}`.toLowerCase();
+    return (
+        detalle.includes('there is no video in this post') ||
+        detalle.includes('no video formats found')
+    );
+}
+
+function extraerMejorCandidatoIg(item) {
+    const candidatos = item?.image_versions2?.candidates;
+    if (!Array.isArray(candidatos) || candidatos.length === 0) return null;
+
+    const ordenados = [...candidatos].sort(
+        (a, b) => (b.width || 0) * (b.height || 0) - (a.width || 0) * (a.height || 0)
+    );
+    return ordenados[0]?.url || null;
+}
+
+async function obtenerImagenesPostInstagram(urlPost) {
+    const cookieHeader = await construirHeaderCookie('ig', ['instagram.com']);
+    const headers = {
+        'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'es-ES,es;q=0.9,en;q=0.8',
+        ...(cookieHeader ? { Cookie: cookieHeader } : {})
+    };
+
+    // 1. Intentar endpoint JSON web (?__a=1&__d=dis)
+    try {
+        const cleanUrl = urlPost.split('?')[0].replace(/\/?$/, '/');
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 15_000);
+
+        const resJson = await fetch(`${cleanUrl}?__a=1&__d=dis`, {
+            signal: controller.signal,
+            headers: {
+                ...headers,
+                Accept: 'application/json',
+                'X-IG-App-ID': '936619743392459',
+                'X-Requested-With': 'XMLHttpRequest'
+            }
+        });
+        clearTimeout(timer);
+
+        if (resJson.ok) {
+            const data = await resJson.json();
+            const item = data?.items?.[0] || data?.graphql?.shortcode_media;
+
+            if (item) {
+                const caption =
+                    item?.caption?.text ||
+                    item?.edge_media_to_caption?.edges?.[0]?.node?.text ||
+                    '';
+
+                if (Array.isArray(item.carousel_media) && item.carousel_media.length > 0) {
+                    const urls = item.carousel_media
+                        .map(extraerMejorCandidatoIg)
+                        .filter(Boolean);
+                    if (urls.length > 0) {
+                        return { imagenes: urls, caption };
+                    }
+                }
+
+                if (Array.isArray(item?.edge_sidecar_to_children?.edges)) {
+                    const urls = item.edge_sidecar_to_children.edges
+                        .map((e) => e?.node?.display_url)
+                        .filter(Boolean);
+                    if (urls.length > 0) {
+                        return { imagenes: urls, caption };
+                    }
+                }
+
+                const unica = extraerMejorCandidatoIg(item) || item.display_url;
+                if (unica) {
+                    return { imagenes: [unica], caption };
+                }
+            }
+        }
+    } catch {
+        // Probar respaldo HTML
+    }
+
+    // 2. Respaldo: extraer URLs de alta resolución o meta og:image desde el HTML autenticado
+    try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 15_000);
+
+        const resHtml = await fetch(urlPost, {
+            signal: controller.signal,
+            headers
+        });
+        clearTimeout(timer);
+
+        if (!resHtml.ok) return null;
+        const html = await resHtml.text();
+
+        const matches = [...html.matchAll(/"display_url":"(https:[^"]+)"/g)].map((m) =>
+            m[1].replace(/\\u0026/g, '&').replace(/\\\//g, '/')
+        );
+
+        const unicas = [...new Set(matches)];
+        if (unicas.length > 0) {
+            return { imagenes: unicas, caption: '' };
+        }
+
+        const ogMatch = html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i);
+        if (ogMatch?.[1]) {
+            const limpia = ogMatch[1].replace(/&amp;/g, '&');
+            return { imagenes: [limpia], caption: '' };
+        }
+    } catch {
+        // Ignorar
+    }
+
+    return null;
 }
 
 export const igCmd = {
@@ -64,12 +177,14 @@ export const igCmd = {
     cooldown: 10 * 1000,
     onlyAuthorized: false,
     onlyGroup: false,
+    onlyPrivate: false,
 
     async execute(ctx) {
         const { sock, msg, chatId, rawText } = ctx;
-        const url = extraerUrl(rawText);
+        const urlRaw = extraerUrl(rawText);
+        const infoUrl = urlRaw ? analizarUrlInstagram(urlRaw) : null;
 
-        if (!url || !esUrlInstagramValida(url)) {
+        if (!infoUrl) {
             await safelyResponse(
                 sock,
                 msg,
@@ -79,6 +194,7 @@ export const igCmd = {
             return;
         }
 
+        const { url } = infoUrl;
         const idArchivo = `ig_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
         const plantillaSalida = path.join(TEMP_DIR, `${idArchivo}.%(ext)s`);
 
@@ -89,24 +205,56 @@ export const igCmd = {
                 await fs.mkdir(TEMP_DIR, { recursive: true });
                 await actualizarPresenciaSegura(sock, chatId, 'composing');
 
-                const argsCookies = await obtenerArgsCookiesIg();
+                const argsCookies = await obtenerArgsCookies('ig');
+                let infoRaw = '';
 
-                const { stdout: infoRaw } = await execFileAsync(
-                    'yt-dlp',
-                    [
-                        '--no-playlist',
-                        '--no-warnings',
-                        '--socket-timeout',
-                        '15',
-                        ...argsCookies,
-                        '--print',
-                        '%(duration)s\t%(filesize,filesize_approx)s\t%(title)s',
-                        url
-                    ],
-                    { timeout: 25_000, maxBuffer: 10 * 1024 * 1024 }
-                );
+                try {
+                    const resMeta = await execFileAsync(
+                        'yt-dlp',
+                        [
+                            '--no-playlist',
+                            '--no-warnings',
+                            '--socket-timeout',
+                            '30',
+                            ...argsCookies,
+                            '--print',
+                            '%(duration)s\t%(filesize,filesize_approx)s\t%(title)s',
+                            url
+                        ],
+                        { timeout: 60_000, maxBuffer: 10 * 1024 * 1024 }
+                    );
+                    infoRaw = resMeta.stdout || '';
+                } catch (errMeta) {
+                    // Si es una publicación de fotos o carrusel sin video, extraer imágenes
+                    if (esErrorSinVideoIg(errMeta)) {
+                        const packFotos = await obtenerImagenesPostInstagram(url);
+                        if (packFotos && packFotos.imagenes.length > 0) {
+                            const seleccion = packFotos.imagenes.slice(0, MAX_IMAGES);
+                            const descargadas = [];
 
-                const lineaMeta = (infoRaw || '').trim().split('\n').pop() || '';
+                            for (const imgUrl of seleccion) {
+                                const imgData = await descargarImagenBuffer(imgUrl);
+                                if (imgData) descargadas.push(imgData);
+                            }
+
+                            if (descargadas.length > 0) {
+                                const notaExtra =
+                                    packFotos.imagenes.length > MAX_IMAGES
+                                        ? `\n\n_Nota: Esta publicación tiene ${packFotos.imagenes.length} imágenes; Neeko envió las primeras ${MAX_IMAGES}._`
+                                        : '';
+                                const caption = `${(packFotos.caption || 'Imagen de Instagram').slice(0, 900)}${notaExtra}`;
+
+                                await actualizarPresenciaSegura(sock, chatId, 'paused');
+                                await enviarAlbumImagenes(sock, chatId, msg, descargadas, caption);
+                                return;
+                            }
+                        }
+                    }
+
+                    throw errMeta;
+                }
+
+                const lineaMeta = infoRaw.trim().split('\n').pop() || '';
                 const [durRaw = '', sizeRaw = '', tituloRaw = ''] = lineaMeta.split('\t');
 
                 const duracion = Number(durRaw);
@@ -139,7 +287,7 @@ export const igCmd = {
                     [
                         '--no-playlist',
                         '--socket-timeout',
-                        '15',
+                        '30',
                         ...argsCookies,
                         '--max-filesize',
                         `${MAX_SIZE_MB}M`,
@@ -162,7 +310,7 @@ export const igCmd = {
                     await safelyResponse(
                         sock,
                         msg,
-                        `No se descargó el video de Instagram (puede ser una foto/carrusel, superar los *${MAX_SIZE_MB} MB* o requerir cuenta pública).`,
+                        `No se descargó el video de Instagram (puede superar los *${MAX_SIZE_MB} MB* o requerir sesión).`,
                         true
                     );
                     return;
@@ -205,22 +353,10 @@ export const igCmd = {
             });
         } catch (error) {
             await actualizarPresenciaSegura(sock, chatId, 'paused');
-            if (error instanceof ColaDescargasLlenaError) {
-                await safelyResponse(
-                    sock,
-                    msg,
-                    'Hay varias descargas en curso ahora mismo. Intenta de nuevo en unos segundos.',
-                    true
-                );
-                return;
-            }
-            console.error('Error en comando ig:', error?.stderr || error);
-            await safelyResponse(
-                sock,
-                msg,
-                'No pude descargar ese enlace de Instagram. Revisa que sea público y tenga video.',
-                true
-            );
+            await manejarErrorDescarga(sock, msg, error, {
+                plataforma: 'ig',
+                contextoLog: 'ig'
+            });
         } finally {
             try {
                 const restos = await fs.readdir(TEMP_DIR);
