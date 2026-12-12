@@ -291,7 +291,7 @@ export async function ejecutarGalleryDl(
     try {
         await fs.mkdir(jobDir, { recursive: true });
 
-        await execFileAsync(
+        const { stderr } = await execFileAsync(
             'gallery-dl',
             [
                 ...argsCookies,
@@ -312,7 +312,7 @@ export async function ejecutarGalleryDl(
             { timeout: timeoutMs, maxBuffer: 10 * 1024 * 1024 }
         );
 
-        const entradas = await fs.readdir(jobDir);
+        const entradas = await fs.readdir(jobDir, { recursive: true });
         const metadatos = [];
         for (const nombre of entradas) {
             if (!nombre.endsWith('.json')) continue;
@@ -325,34 +325,38 @@ export async function ejecutarGalleryDl(
 
         let caption = '';
         for (const { nombre } of metadatos) {
-            if (nombre.endsWith('.json')) {
-                try {
-                    const rawJson = await fs.readFile(path.join(jobDir, nombre), 'utf8');
-                    const parsed = JSON.parse(rawJson);
-                    const texto =
-                        parsed?.caption ||
-                        parsed?.description ||
-                        parsed?.content ||
-                        parsed?.title ||
-                        '';
-                    if (typeof texto === 'string' && texto.trim()) {
-                        caption = texto.trim();
-                        break;
-                    }
-                } catch {
-                    // Ignorar JSON malformado
+            try {
+                const rawJson = await fs.readFile(path.join(jobDir, nombre), 'utf8');
+                const parsed = JSON.parse(rawJson);
+                const texto =
+                    parsed?.caption ||
+                    parsed?.description ||
+                    parsed?.content ||
+                    parsed?.title ||
+                    '';
+                if (typeof texto === 'string' && texto.trim()) {
+                    caption = texto.trim();
+                    break;
                 }
+            } catch {
+                // Ignorar JSON malformado
             }
         }
 
-        const imagenes = [];
-        for (const { nombre } of metadatos) {
+        const archivosMedia = [];
+        for (const nombre of entradas) {
             if (nombre.endsWith('.json') || nombre.endsWith('.part')) continue;
+            const st = await fs.stat(path.join(jobDir, nombre)).catch(() => null);
+            if (st?.isFile() && st.size > 0 && st.size <= maxBytes) {
+                archivosMedia.push({ nombre, mtimeMs: st.mtimeMs });
+            }
+        }
+        archivosMedia.sort((a, b) => a.mtimeMs - b.mtimeMs);
 
+        const imagenes = [];
+        for (const { nombre } of archivosMedia) {
             const rutaCompleta = path.join(jobDir, nombre);
             const ext = path.extname(nombre).toLowerCase();
-            const stat = await fs.stat(rutaCompleta).catch(() => null);
-            if (!stat || !stat.isFile() || stat.size === 0 || stat.size > maxBytes) continue;
 
             if (EXT_IMAGENES.has(ext)) {
                 const buffer = await fs.readFile(rutaCompleta);
@@ -380,6 +384,15 @@ export async function ejecutarGalleryDl(
             }
         }
 
+        if (imagenes.length === 0 && videosExportados.length === 0) {
+            const detalleStderr = String(stderr || '').trim();
+            const errVacio = new Error(
+                detalleStderr || 'gallery-dl no descargó ningún archivo multimedia'
+            );
+            errVacio.stderr = detalleStderr;
+            throw errVacio;
+        }
+
         return {
             imagenes,
             videos: videosExportados,
@@ -390,7 +403,7 @@ export async function ejecutarGalleryDl(
             await fs.unlink(vidPath).catch(() => {});
         }
         if (err?.code === 'ENOENT') {
-            console.warn('[gallery-dl] Binario no encontrado en PATH (pip install -U gallery-dl)');
+            console.warn('[gallery-dl] Binario no encontrado en PATH');
         }
         throw err;
     } finally {

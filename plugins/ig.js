@@ -41,13 +41,23 @@ function analizarUrlInstagram(urlStr) {
         }
 
         const match = parsed.pathname.match(
-            /^\/(?:reel|reels|p|tv|stories|share\/(?:reel|p))\/([^/?#]+)/i
+            /^\/(reel|reels|p|tv|stories|share\/(?:reel|p))\/([^/?#]+)/i
         );
         if (!match) return null;
 
+        const tipoRuta = match[1].toLowerCase();
+        const shortcode = match[2];
+        let urlLimpia = urlStr;
+
+        if (tipoRuta === 'stories') {
+            urlLimpia = `https://www.instagram.com${parsed.pathname}`;
+        } else if (!tipoRuta.startsWith('share/')) {
+            urlLimpia = `https://www.instagram.com/${tipoRuta}/${shortcode}/`;
+        }
+
         return {
-            url: urlStr,
-            shortcode: match[1]
+            url: urlLimpia,
+            shortcode
         };
     } catch {
         return null;
@@ -169,31 +179,29 @@ export const igCmd = {
                             `[IG] gallery-dl ${shortcode}: ${gdl.imagenes.length} fotos, ${gdl.videos.length} videos.`
                         );
 
-                        if (totalItems > 0) {
-                            const notaLimite =
-                                totalItems >= MAX_IMAGES
-                                    ? `\n\n_Nota: Neeko muestra hasta ${MAX_IMAGES} elementos por publicación._`
-                                    : '';
-                            const caption = `${(gdl.caption || 'Publicación de Instagram').slice(0, 900)}${notaLimite}`;
+                        const notaLimite =
+                            totalItems >= MAX_IMAGES
+                                ? `\n\n_Nota: Neeko muestra hasta ${MAX_IMAGES} elementos por publicación._`
+                                : '';
+                        const caption = `${(gdl.caption || 'Publicación de Instagram').slice(0, 900)}${notaLimite}`;
 
-                            await actualizarPresenciaSegura(sock, chatId, 'paused');
+                        await actualizarPresenciaSegura(sock, chatId, 'paused');
 
-                            if (gdl.imagenes.length > 0) {
-                                await enviarAlbumImagenes(sock, chatId, msg, gdl.imagenes, caption);
-                            }
-
-                            if (gdl.videos.length > 0) {
-                                await enviarVideosNormalizadosIg(
-                                    sock,
-                                    chatId,
-                                    msg,
-                                    gdl.videos,
-                                    idArchivo,
-                                    gdl.imagenes.length === 0 ? caption : ''
-                                );
-                            }
-                            return;
+                        if (gdl.imagenes.length > 0) {
+                            await enviarAlbumImagenes(sock, chatId, msg, gdl.imagenes, caption);
                         }
+
+                        if (gdl.videos.length > 0) {
+                            await enviarVideosNormalizadosIg(
+                                sock,
+                                chatId,
+                                msg,
+                                gdl.videos,
+                                idArchivo,
+                                gdl.imagenes.length === 0 ? caption : ''
+                            );
+                        }
+                        return;
                     }
 
                     throw errMeta;
