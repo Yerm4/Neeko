@@ -18,6 +18,16 @@ import { resolverAudioParaSticker } from '#core/soundSticker.js';
 const execFileAsync = promisify(execFile);
 const MAX_TOVID_AUDIO_SEC = 30;
 
+function resolverColorFondo(rawText = '') {
+    const tokens = String(rawText).trim().split(/\s+/).slice(1);
+    for (const token of tokens) {
+        const norm = token.toLowerCase();
+        if (norm === 'white' || norm === 'blanco') return 'white';
+        if (norm === 'black' || norm === 'negro') return 'black';
+    }
+    return 'black';
+}
+
 function extraerStickerMessage(mensajeObj) {
     const contenido = extraerContenidoMensaje(mensajeObj);
     return (
@@ -104,20 +114,20 @@ function analizarFramesWebp(webpBuffer) {
     return { canvasWidth, canvasHeight, frames };
 }
 
-async function compositarFramesDelta(tempDir, framePaths, meta) {
+async function compositarFramesDelta(tempDir, framePaths, meta, colorFondo = 'black') {
     const { canvasWidth, canvasHeight, frames } = meta;
     const widthPar = Math.max(2, Math.floor(canvasWidth / 2) * 2);
     const heightPar = Math.max(2, Math.floor(canvasHeight / 2) * 2);
 
-    const baseBlanca = path.join(tempDir, 'base_blanca.png');
+    const baseLienzo = path.join(tempDir, `base_${colorFondo}.png`);
     await execFileAsync(
         'ffmpeg',
-        ['-y', '-f', 'lavfi', '-i', `color=c=white:s=${widthPar}x${heightPar}`, '-frames:v', '1', baseBlanca],
+        ['-y', '-f', 'lavfi', '-i', `color=c=${colorFondo}:s=${widthPar}x${heightPar}`, '-frames:v', '1', baseLienzo],
         { timeout: 15_000 }
     );
 
     const compositados = [];
-    let lienzoActual = baseBlanca;
+    let lienzoActual = baseLienzo;
 
     for (let i = 0; i < framePaths.length; i++) {
         const info = frames[i] || { x: 0, y: 0, dispose: 1 };
@@ -137,7 +147,7 @@ async function compositarFramesDelta(tempDir, framePaths, meta) {
         );
 
         compositados.push(salidaFrame);
-        lienzoActual = info.dispose === 1 ? baseBlanca : salidaFrame;
+        lienzoActual = info.dispose === 1 ? baseLienzo : salidaFrame;
     }
 
     return compositados;
@@ -151,7 +161,7 @@ export const toVidCmd = {
     onlyGroup: false,
 
     async execute(ctx) {
-        const { sock, msg, chatId } = ctx;
+        const { sock, msg, chatId, rawText } = ctx;
         const ctxInfo = getContextInfo(msg);
         const mensajeCitado = ctxInfo?.quotedMessage;
         const stickerCitado = mensajeCitado ? extraerStickerMessage(mensajeCitado) : null;
@@ -160,12 +170,13 @@ export const toVidCmd = {
             await safelyResponse(
                 sock,
                 msg,
-                'Responde a un sticker animado con *!tovid* para convertirlo en video.',
+                'Responde a un sticker animado con *!tovid* (o *!tovid white* / *!tovid black*) para convertirlo en video.',
                 true
             );
             return;
         }
 
+        const colorFondo = resolverColorFondo(rawText);
         const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'neeko-tovid-'));
         const concatPath = path.join(tempDir, 'frames.txt');
         const mp4Path = path.join(tempDir, 'salida.mp4');
@@ -229,6 +240,7 @@ export const toVidCmd = {
 
             console.log('[ToVid Debug] Iniciando conversión:', {
                 esAnimado,
+                colorFondo,
                 conAudio: Boolean(audioResuelto?.audioBuffer),
                 origenAudio: audioResuelto?.source || null,
                 audioBytes: audioResuelto?.audioBuffer?.length || 0
@@ -277,7 +289,7 @@ export const toVidCmd = {
                         '-t', String(duracionAudioSeg),
                         '-i', staticPngPath,
                         '-i', audioPath,
-                        '-vf', 'format=rgba,split[fg][bg];[bg]drawbox=c=white@1.0:t=fill:replace=1[white];[white][fg]overlay=format=rgb,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p',
+                        '-vf', `format=rgba,split[fg][bg];[bg]drawbox=c=${colorFondo}@1.0:t=fill:replace=1[bg_solid];[bg_solid][fg]overlay=format=rgb,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p`,
                         '-c:v', 'libx264',
                         '-preset', 'veryfast',
                         '-crf', '23',
@@ -338,7 +350,7 @@ export const toVidCmd = {
             );
 
             const rutasFinales = tieneFramesDelta
-                ? await compositarFramesDelta(tempDir, frameFiles, meta)
+                ? await compositarFramesDelta(tempDir, frameFiles, meta, colorFondo)
                 : frameFiles;
 
             const duracionCicloMs = rutasFinales.reduce(
@@ -379,7 +391,7 @@ export const toVidCmd = {
 
             const filtroVideo = tieneFramesDelta
                 ? 'scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p'
-                : 'format=rgba,split[fg][bg];[bg]drawbox=c=white@1.0:t=fill:replace=1[white];[white][fg]overlay=format=rgb,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p';
+                : `format=rgba,split[fg][bg];[bg]drawbox=c=${colorFondo}@1.0:t=fill:replace=1[bg_solid];[bg_solid][fg]overlay=format=rgb,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p`;
 
             ffmpegArgs.push(
                 '-vf', filtroVideo,
