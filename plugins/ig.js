@@ -14,6 +14,7 @@ import {
     obtenerArgsCookies,
     ejecutarGalleryDl,
     enviarAlbumImagenes,
+    clasificarErrorDescarga,
     manejarErrorDescarga
 } from '#core/downloadErrors.js';
 
@@ -41,7 +42,7 @@ function analizarUrlInstagram(urlStr) {
         }
 
         const match = parsed.pathname.match(
-            /^\/(reel|reels|p|tv|stories|share\/(?:reel|p))\/([^/?#]+)/i
+            /^(?:\/(?!reel|reels|p|tv|stories|share\b)[^/]+)?\/(reel|reels|p|tv|stories|share\/(?:reel|p))\/([^/?#]+)/i
         );
         if (!match) return null;
 
@@ -57,6 +58,7 @@ function analizarUrlInstagram(urlStr) {
 
         return {
             url: urlLimpia,
+            tipoRuta,
             shortcode
         };
     } catch {
@@ -111,6 +113,53 @@ async function enviarVideosNormalizadosIg(sock, chatId, msg, rutasBrutas, idArch
     return enviados;
 }
 
+async function descargarYEnviarConGalleryDl({ sock, msg, chatId, url, shortcode, idArchivo }) {
+    const gdl = await ejecutarGalleryDl(url, {
+        plataforma: 'ig',
+        prefix: 'ig_gdl',
+        maxItems: MAX_IMAGES,
+        maxSizeMb: MAX_SIZE_MB,
+        timeoutMs: 90_000
+    });
+
+    const totalItems = gdl.imagenes.length + gdl.videos.length;
+    console.log(
+        `[IG] gallery-dl ${shortcode}: ${gdl.imagenes.length} fotos, ${gdl.videos.length} videos.`
+    );
+
+    const notaLimite =
+        totalItems >= MAX_IMAGES
+            ? `\n\n_Nota: Neeko muestra hasta ${MAX_IMAGES} elementos por publicación._`
+            : '';
+    const caption = `${(gdl.caption || 'Publicación de Instagram').slice(0, 900)}${notaLimite}`;
+
+    await actualizarPresenciaSegura(sock, chatId, 'paused');
+
+    if (gdl.imagenes.length > 0) {
+        await enviarAlbumImagenes(sock, chatId, msg, gdl.imagenes, caption);
+    }
+
+    if (gdl.videos.length > 0) {
+        const enviados = await enviarVideosNormalizadosIg(
+            sock,
+            chatId,
+            msg,
+            gdl.videos,
+            idArchivo,
+            gdl.imagenes.length === 0 ? caption : ''
+        );
+
+        if (gdl.imagenes.length === 0 && enviados === 0) {
+            await safelyResponse(
+                sock,
+                msg,
+                `El video de la publicación supera el límite de *${MAX_SIZE_MB} MB*.`,
+                true
+            );
+        }
+    }
+}
+
 export const igCmd = {
     name: 'ig',
     triggers: ['!ig', '!insta', '!reel'],
@@ -134,7 +183,7 @@ export const igCmd = {
             return;
         }
 
-        const { url, shortcode } = infoUrl;
+        const { url, tipoRuta, shortcode } = infoUrl;
         const idArchivo = `ig_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
         const plantillaSalida = path.join(TEMP_DIR, `${idArchivo}.%(ext)s`);
 
@@ -144,6 +193,32 @@ export const igCmd = {
             await ejecutarEnColaDescarga(async () => {
                 await fs.mkdir(TEMP_DIR, { recursive: true });
                 await actualizarPresenciaSegura(sock, chatId, 'composing');
+
+                // Los posts (/p/) suelen ser fotos o carruseles: gallery-dl los resuelve en una sola llamada
+                if (tipoRuta === 'p' || tipoRuta === 'share/p') {
+                    try {
+                        await descargarYEnviarConGalleryDl({
+                            sock,
+                            msg,
+                            chatId,
+                            url,
+                            shortcode,
+                            idArchivo
+                        });
+                        return;
+                    } catch (errGdl) {
+                        const { tipo } = clasificarErrorDescarga(errGdl);
+                        if (
+                            tipo === 'auth_requerida' ||
+                            tipo === 'no_disponible' ||
+                            tipo === 'rate_limit' ||
+                            tipo === 'geo_bloqueo'
+                        ) {
+                            throw errGdl;
+                        }
+                        // Si falló por otra razón en /p/, intentar respaldo con yt-dlp
+                    }
+                }
 
                 const argsCookies = await obtenerArgsCookies('ig');
                 let infoRaw = '';
@@ -166,41 +241,14 @@ export const igCmd = {
                     infoRaw = resMeta.stdout || '';
                 } catch (errMeta) {
                     if (esFallbackGalleryDlIg(errMeta)) {
-                        const gdl = await ejecutarGalleryDl(url, {
-                            plataforma: 'ig',
-                            prefix: 'ig_gdl',
-                            maxItems: MAX_IMAGES,
-                            maxSizeMb: MAX_SIZE_MB,
-                            timeoutMs: 90_000
+                        await descargarYEnviarConGalleryDl({
+                            sock,
+                            msg,
+                            chatId,
+                            url,
+                            shortcode,
+                            idArchivo
                         });
-
-                        const totalItems = gdl.imagenes.length + gdl.videos.length;
-                        console.log(
-                            `[IG] gallery-dl ${shortcode}: ${gdl.imagenes.length} fotos, ${gdl.videos.length} videos.`
-                        );
-
-                        const notaLimite =
-                            totalItems >= MAX_IMAGES
-                                ? `\n\n_Nota: Neeko muestra hasta ${MAX_IMAGES} elementos por publicación._`
-                                : '';
-                        const caption = `${(gdl.caption || 'Publicación de Instagram').slice(0, 900)}${notaLimite}`;
-
-                        await actualizarPresenciaSegura(sock, chatId, 'paused');
-
-                        if (gdl.imagenes.length > 0) {
-                            await enviarAlbumImagenes(sock, chatId, msg, gdl.imagenes, caption);
-                        }
-
-                        if (gdl.videos.length > 0) {
-                            await enviarVideosNormalizadosIg(
-                                sock,
-                                chatId,
-                                msg,
-                                gdl.videos,
-                                idArchivo,
-                                gdl.imagenes.length === 0 ? caption : ''
-                            );
-                        }
                         return;
                     }
 
