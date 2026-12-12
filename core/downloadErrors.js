@@ -19,6 +19,13 @@ const RUTAS_RESPALDO_COOKIES = {
     yt: ['config/cookies/yt_cookies.txt', 'yt_cookies.txt']
 };
 
+const COOKIES_SESION_CLAVE = {
+    fb: ['c_user', 'xs'],
+    ig: ['sessionid'],
+    x: ['auth_token'],
+    yt: ['SID', 'SAPISID']
+};
+
 export async function resolverRutaCookies(plataforma) {
     const configurada = SETTINGS.cookies?.[plataforma];
     const candidatos = [
@@ -44,6 +51,53 @@ export async function resolverRutaCookies(plataforma) {
 export async function obtenerArgsCookies(plataforma) {
     const ruta = await resolverRutaCookies(plataforma);
     return ruta ? ['--cookies', ruta] : [];
+}
+
+export async function diagnosticarCookies(plataforma) {
+    const ruta = await resolverRutaCookies(plataforma);
+    if (!ruta) {
+        return { ok: false, motivo: 'archivo_no_encontrado' };
+    }
+
+    const requeridas = COOKIES_SESION_CLAVE[plataforma] || [];
+    if (requeridas.length === 0) {
+        return { ok: true, motivo: 'sin_validacion_especifica' };
+    }
+
+    try {
+        const contenido = await fs.readFile(ruta, 'utf8');
+        const ahoraSec = Math.floor(Date.now() / 1000);
+        const encontradas = new Map();
+
+        for (const linea of contenido.split(/\r?\n/)) {
+            const limpia = linea.trim();
+            if (!limpia || limpia.startsWith('#')) continue;
+
+            const partes = limpia.split('\t');
+            if (partes.length < 7) continue;
+
+            const [, , , , expiresRaw, name, value] = partes;
+            if (!requeridas.includes(name) || !value) continue;
+
+            const expires = Number(expiresRaw);
+            const vencida = Number.isFinite(expires) && expires > 0 && expires < ahoraSec;
+            encontradas.set(name, { vencida });
+        }
+
+        const faltantes = requeridas.filter((k) => !encontradas.has(k));
+        if (faltantes.length > 0) {
+            return { ok: false, motivo: `faltan_cookies_sesion:${faltantes.join(',')}` };
+        }
+
+        const vencidas = requeridas.filter((k) => encontradas.get(k)?.vencida);
+        if (vencidas.length > 0) {
+            return { ok: false, motivo: `cookies_vencidas:${vencidas.join(',')}` };
+        }
+
+        return { ok: true, motivo: 'activas' };
+    } catch {
+        return { ok: false, motivo: 'error_lectura' };
+    }
 }
 
 export async function construirHeaderCookie(plataforma, dominiosFiltro = []) {
@@ -268,7 +322,6 @@ export async function enviarAlbumImagenes(sock, chatId, msg, descargadas, captio
 }
 
 function obtenerTextoErrorLimpio(error) {
-    // Eliminar la línea "Command failed: yt-dlp ... --socket-timeout 30 ..." para evitar falsos positivos con CLI flags
     const msgSinComando = String(error?.message || '').replace(/^Command failed:[^\n]*\n?/i, '');
     return [
         error?.signal,
@@ -433,10 +486,11 @@ export async function manejarErrorDescarga(
             error;
         console.error(`Error en comando ${contextoLog} [${clasificado.tipo}]:`, detalleLog);
 
-        if (clasificado.tipo === 'auth_requerida') {
-            console.warn(
-                `[Cookies ${plataforma.toUpperCase()}] Posible sesión vencida, checkpoint o archivo faltante en config/cookies/.`
-            );
+        if (clasificado.tipo === 'auth_requerida' || clasificado.tipo === 'sin_media') {
+            const diag = await diagnosticarCookies(plataforma);
+            if (!diag.ok) {
+                console.warn(`[Cookies ${plataforma.toUpperCase()}] Estado: ${diag.motivo}`);
+            }
         }
     }
 

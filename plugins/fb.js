@@ -50,6 +50,10 @@ function esUrlFacebookValida(urlStr) {
     }
 }
 
+function esUrlExclusivaDeVideoFb(urlStr) {
+    return /\/(?:share\/(?:v|r)|reel|watch|videos)\b|fb\.watch/i.test(urlStr);
+}
+
 function esErrorFallbackFb(error) {
     const detalle = `${error?.stderr || ''} ${error?.message || ''}`.toLowerCase();
     return (
@@ -67,9 +71,30 @@ function decodificarUrlJsonFb(raw) {
         .replace(/&amp;/g, '&');
 }
 
+function normalizarUrlVideoFb(urlStr) {
+    try {
+        const u = new URL(urlStr);
+        const matchReel = u.pathname.match(/\/reel\/(\d+)/i);
+        if (matchReel) {
+            return `https://www.facebook.com/reel/${matchReel[1]}/`;
+        }
+        const matchVideo = u.pathname.match(/\/videos\/(\d+)/i);
+        if (matchVideo) {
+            return `https://www.facebook.com/watch/?v=${matchVideo[1]}`;
+        }
+        const vParam = u.searchParams.get('v');
+        if (vParam && /^\d+$/.test(vParam)) {
+            return `https://www.facebook.com/watch/?v=${vParam}`;
+        }
+    } catch {
+        // Ignorar
+    }
+    return urlStr;
+}
+
 async function resolverEnlaceCompartidoFb(urlOriginal) {
     if (!/\/share\/|fb\.watch/i.test(urlOriginal)) {
-        return urlOriginal;
+        return normalizarUrlVideoFb(urlOriginal);
     }
 
     const cookieHeader = await construirHeaderCookie('fb', ['facebook.com']);
@@ -93,7 +118,19 @@ async function resolverEnlaceCompartidoFb(urlOriginal) {
         if (urlFinal.includes('/checkpoint/') || urlFinal.includes('/login')) {
             return urlOriginal;
         }
-        return urlFinal;
+
+        if (urlFinal !== urlOriginal) {
+            return normalizarUrlVideoFb(urlFinal);
+        }
+
+        const html = await res.text();
+        const ogUrlMatch = html.match(/<meta[^>]+property=["']og:url["'][^>]+content=["']([^"']+)["']/i);
+        if (ogUrlMatch?.[1]) {
+            const ogUrl = ogUrlMatch[1].replace(/&amp;/g, '&');
+            return normalizarUrlVideoFb(ogUrl);
+        }
+
+        return urlOriginal;
     } catch {
         return urlOriginal;
     } finally {
@@ -101,105 +138,154 @@ async function resolverEnlaceCompartidoFb(urlOriginal) {
     }
 }
 
-async function extraerMediaDesdeHtmlFacebook(urlPost) {
-    const cookieHeader = await construirHeaderCookie('fb', ['facebook.com']);
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 20_000);
+function buscarUrlVideoEnHtml(html) {
+    const clavesVideo = [
+        'browser_native_hd_url',
+        'playable_url_quality_hd',
+        'hd_src_no_ratelimit',
+        'hd_src',
+        'progressive_url',
+        'browser_native_sd_url',
+        'playable_url',
+        'sd_src_no_ratelimit',
+        'sd_src'
+    ];
 
-    try {
-        const res = await fetch(urlPost, {
-            signal: controller.signal,
-            redirect: 'follow',
-            headers: {
-                'User-Agent':
-                    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-                Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-                'Accept-Language': 'es-ES,es;q=0.9,en;q=0.8',
-                'Sec-Fetch-Dest': 'document',
-                'Sec-Fetch-Mode': 'navigate',
-                'Sec-Fetch-Site': 'none',
-                ...(cookieHeader ? { Cookie: cookieHeader } : {})
+    for (const clave of clavesVideo) {
+        const regex = new RegExp(`"${clave}"\\s*:\\s*"(https:[^"]+)"`, 'gi');
+        for (const m of html.matchAll(regex)) {
+            if (!m?.[1]) continue;
+            const videoUrl = decodificarUrlJsonFb(m[1]);
+            if (videoUrl.includes('fbcdn.net') || videoUrl.includes('.mp4')) {
+                return videoUrl;
             }
-        });
-
-        if (!res.ok) return null;
-        const urlFinal = res.url || urlPost;
-        const html = await res.text();
-
-        // Detectar si Facebook mandó la cuenta a verificación (checkpoint) o pantalla de login
-        if (
-            urlFinal.includes('/checkpoint/') ||
-            html.includes('checkpoint_interstitial') ||
-            html.includes('id="login_form"')
-        ) {
-            const errAuth = new Error('Facebook checkpoint or login required');
-            errAuth.neekoTipo = 'auth_requerida';
-            throw errAuth;
         }
+    }
 
-        const tituloMatch = html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i);
-        const titulo = tituloMatch?.[1]
-            ? tituloMatch[1].replace(/&amp;/g, '&').trim()
-            : 'Publicación de Facebook';
+    // Respaldo de versión móvil: /video_redirect/?src=...
+    const redirectMatch = html.match(/\/video_redirect\/\?src=([^"'&]+)/i);
+    if (redirectMatch?.[1]) {
+        try {
+            const decoded = decodeURIComponent(redirectMatch[1]);
+            if (decoded.startsWith('http')) {
+                return decoded;
+            }
+        } catch {
+            // Ignorar
+        }
+    }
 
-        // 1. Buscar URLs directas de video MP4 embebidas en el JSON de Facebook
-        const clavesVideo = [
-            'browser_native_hd_url',
-            'playable_url_quality_hd',
-            'browser_native_sd_url',
-            'playable_url'
-        ];
+    return null;
+}
 
-        for (const clave of clavesVideo) {
-            const regex = new RegExp(`"${clave}"\\s*:\\s*"(https:[^"]+)"`, 'i');
-            const m = html.match(regex);
-            if (m?.[1]) {
-                const videoUrl = decodificarUrlJsonFb(m[1]);
-                if (videoUrl.includes('.mp4') || videoUrl.includes('fbcdn.net')) {
-                    return {
-                        tipo: 'video',
-                        videoUrl,
-                        titulo
-                    };
+async function extraerMediaDesdeHtmlFacebook(urlPost, soloVideo = false) {
+    const cookieHeader = await construirHeaderCookie('fb', ['facebook.com']);
+    const variantesUrl = [
+        urlPost,
+        urlPost.replace(/^https:\/\/(?:www\.)?facebook\.com/i, 'https://m.facebook.com')
+    ];
+
+    let htmlPrincipal = '';
+    let titulo = 'Publicación de Facebook';
+
+    for (const candidatoUrl of [...new Set(variantesUrl)]) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 20_000);
+
+        try {
+            const isMobile = candidatoUrl.includes('m.facebook.com');
+            const res = await fetch(candidatoUrl, {
+                signal: controller.signal,
+                redirect: 'follow',
+                headers: {
+                    'User-Agent': isMobile
+                        ? 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36'
+                        : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+                    Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                    'Accept-Language': 'es-ES,es;q=0.9,en;q=0.8',
+                    'Sec-Fetch-Dest': 'document',
+                    'Sec-Fetch-Mode': 'navigate',
+                    'Sec-Fetch-Site': 'none',
+                    ...(cookieHeader ? { Cookie: cookieHeader } : {})
+                }
+            });
+
+            if (!res.ok) continue;
+            const urlFinal = res.url || candidatoUrl;
+            const html = await res.text();
+
+            if (
+                urlFinal.includes('/checkpoint/') ||
+                html.includes('checkpoint_interstitial') ||
+                html.includes('id="login_form"')
+            ) {
+                const errAuth = new Error('Facebook checkpoint or login required');
+                errAuth.neekoTipo = 'auth_requerida';
+                throw errAuth;
+            }
+
+            if (!htmlPrincipal) {
+                htmlPrincipal = html;
+                const tituloMatch = html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i);
+                if (tituloMatch?.[1]) {
+                    titulo = tituloMatch[1].replace(/&amp;/g, '&').trim();
                 }
             }
-        }
 
-        // 2. Buscar imágenes adjuntas si el post es de fotos
-        const candidatos = [];
-        for (const m of html.matchAll(/"image"\s*:\s*\{\s*"uri"\s*:\s*"(https:[^"]+scontent[^"]+)"/g)) {
-            candidatos.push(decodificarUrlJsonFb(m[1]));
+            const videoUrl = buscarUrlVideoEnHtml(html);
+            if (videoUrl) {
+                return {
+                    tipo: 'video',
+                    videoUrl,
+                    titulo
+                };
+            }
+        } catch (e) {
+            if (e?.neekoTipo === 'auth_requerida') throw e;
+        } finally {
+            clearTimeout(timer);
         }
+    }
 
-        const ogMatch = html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i);
+    // Si el enlace era explícitamente de video (/share/v/, /reel/, /watch/, /videos/), NO extraer miniaturas
+    if (soloVideo || !htmlPrincipal) {
+        return null;
+    }
+
+    // Solo para posts de fotos (/share/p/, /posts/, /photo/): extraer fotos adjuntas del post, nunca del feed
+    const candidatos = [];
+    for (const m of htmlPrincipal.matchAll(/"photo_image"\s*:\s*\{\s*"uri"\s*:\s*"(https:[^"]+scontent[^"]+)"/g)) {
+        candidatos.push(decodificarUrlJsonFb(m[1]));
+    }
+
+    if (candidatos.length === 0) {
+        const ogMatch = htmlPrincipal.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i);
         if (ogMatch?.[1] && ogMatch[1].includes('scontent')) {
             candidatos.push(ogMatch[1].replace(/&amp;/g, '&'));
         }
-
-        const filtradas = [];
-        const vistas = new Set();
-        for (const u of candidatos) {
-            if (/\/(s|p)(?:32|36|40|48|50|60|72|80)x\d+\//i.test(u)) continue;
-            if (u.includes('cp0') || u.includes('emoji.php')) continue;
-
-            const claveBase = u.split('?')[0];
-            if (vistas.has(claveBase)) continue;
-            vistas.add(claveBase);
-            filtradas.push(u);
-        }
-
-        if (filtradas.length > 0) {
-            return {
-                tipo: 'imagenes',
-                imagenes: filtradas,
-                titulo
-            };
-        }
-
-        return null;
-    } finally {
-        clearTimeout(timer);
     }
+
+    const filtradas = [];
+    const vistas = new Set();
+    for (const u of candidatos) {
+        if (/\/(s|p)(?:32|36|40|48|50|60|72|80)x\d+\//i.test(u)) continue;
+        if (u.includes('cp0') || u.includes('emoji.php')) continue;
+
+        const claveBase = u.split('?')[0];
+        if (vistas.has(claveBase)) continue;
+        vistas.add(claveBase);
+        filtradas.push(u);
+    }
+
+    if (filtradas.length > 0) {
+        return {
+            tipo: 'imagenes',
+            imagenes: filtradas,
+            titulo
+        };
+    }
+
+    return null;
 }
 
 async function descargarVideoDirectoFb(videoUrl, rutaDestino) {
@@ -263,6 +349,7 @@ export const fbCmd = {
                 await actualizarPresenciaSegura(sock, chatId, 'composing');
 
                 const url = await resolverEnlaceCompartidoFb(urlInicial);
+                const soloVideo = esUrlExclusivaDeVideoFb(urlInicial) || esUrlExclusivaDeVideoFb(url);
                 const argsCookies = await obtenerArgsCookies('fb');
                 let infoRaw = '';
 
@@ -284,7 +371,7 @@ export const fbCmd = {
                     infoRaw = resMeta.stdout || '';
                 } catch (errMeta) {
                     if (esErrorFallbackFb(errMeta)) {
-                        const mediaHtml = await extraerMediaDesdeHtmlFacebook(url);
+                        const mediaHtml = await extraerMediaDesdeHtmlFacebook(url, soloVideo);
 
                         if (mediaHtml?.tipo === 'video') {
                             const rutaBruta = path.join(TEMP_DIR, `${idArchivo}_direct.mp4`);
@@ -315,7 +402,7 @@ export const fbCmd = {
                             }
                         }
 
-                        if (mediaHtml?.tipo === 'imagenes' && mediaHtml.imagenes.length > 0) {
+                        if (!soloVideo && mediaHtml?.tipo === 'imagenes' && mediaHtml.imagenes.length > 0) {
                             const seleccion = mediaHtml.imagenes.slice(0, MAX_IMAGES);
                             const descargadas = [];
 

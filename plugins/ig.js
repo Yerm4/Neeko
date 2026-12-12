@@ -77,14 +77,36 @@ function esErrorSinVideoIg(error) {
     );
 }
 
+function extraerShortcodesSlidesDesdeStderr(stderr, shortcodePrincipal) {
+    const texto = String(stderr || '');
+    const codes = [];
+    for (const m of texto.matchAll(/\[Instagram\]\s+([A-Za-z0-9_-]{6,20}):\s+No video formats found/gi)) {
+        const code = m[1];
+        if (code && code !== shortcodePrincipal && !codes.includes(code)) {
+            codes.push(code);
+        }
+    }
+    return codes;
+}
+
 function extraerMejorCandidatoIg(item) {
     const candidatos = item?.image_versions2?.candidates;
-    if (!Array.isArray(candidatos) || candidatos.length === 0) return null;
+    if (Array.isArray(candidatos) && candidatos.length > 0) {
+        const ordenados = [...candidatos].sort(
+            (a, b) => (b.width || 0) * (b.height || 0) - (a.width || 0) * (a.height || 0)
+        );
+        if (ordenados[0]?.url) return ordenados[0].url;
+    }
 
-    const ordenados = [...candidatos].sort(
-        (a, b) => (b.width || 0) * (b.height || 0) - (a.width || 0) * (a.height || 0)
-    );
-    return ordenados[0]?.url || null;
+    const resources = item?.display_resources;
+    if (Array.isArray(resources) && resources.length > 0) {
+        const ordenados = [...resources].sort(
+            (a, b) => (b.config_width || 0) - (a.config_width || 0)
+        );
+        if (ordenados[0]?.src) return ordenados[0].src;
+    }
+
+    return item?.display_url || null;
 }
 
 function extraerMediaDeItemIg(item) {
@@ -97,7 +119,7 @@ function extraerMediaDeItemIg(item) {
 
     if (Array.isArray(item.carousel_media) && item.carousel_media.length > 0) {
         const urls = item.carousel_media
-            .map((slide) => extraerMejorCandidatoIg(slide) || slide?.display_url)
+            .map((slide) => extraerMejorCandidatoIg(slide))
             .filter(Boolean);
         if (urls.length > 0) {
             return { imagenes: [...new Set(urls)], caption };
@@ -106,14 +128,14 @@ function extraerMediaDeItemIg(item) {
 
     if (Array.isArray(item?.edge_sidecar_to_children?.edges) && item.edge_sidecar_to_children.edges.length > 0) {
         const urls = item.edge_sidecar_to_children.edges
-            .map((e) => e?.node?.display_url)
+            .map((e) => extraerMejorCandidatoIg(e?.node))
             .filter(Boolean);
         if (urls.length > 0) {
             return { imagenes: [...new Set(urls)], caption };
         }
     }
 
-    const unica = extraerMejorCandidatoIg(item) || item.display_url;
+    const unica = extraerMejorCandidatoIg(item);
     if (unica) {
         return { imagenes: [unica], caption };
     }
@@ -126,9 +148,15 @@ function buscarItemMediaEnJsonIg(nodo, shortcodeObjetivo, visitados = new Set())
     if (visitados.has(nodo)) return null;
     visitados.add(nodo);
 
+    const coincideCode =
+        !shortcodeObjetivo ||
+        nodo.code === shortcodeObjetivo ||
+        nodo.shortcode === shortcodeObjetivo;
+
     if (
         (Array.isArray(nodo.carousel_media) && nodo.carousel_media.length > 0) ||
-        (nodo.image_versions2?.candidates && (!shortcodeObjetivo || nodo.code === shortcodeObjetivo))
+        (Array.isArray(nodo?.edge_sidecar_to_children?.edges) && nodo.edge_sidecar_to_children.edges.length > 0) ||
+        ((nodo.image_versions2?.candidates || nodo.display_url) && coincideCode)
     ) {
         const extraido = extraerMediaDeItemIg(nodo);
         if (extraido) return extraido;
@@ -152,20 +180,10 @@ function buscarItemMediaEnJsonIg(nodo, shortcodeObjetivo, visitados = new Set())
     return null;
 }
 
-async function obtenerImagenesPostInstagram(shortcode, urlPost) {
-    const cookieHeader = await construirHeaderCookie('ig', ['instagram.com']);
-    const csrfToken = await extraerValorCookie('ig', 'csrftoken', ['instagram.com']);
+async function obtenerPostIndividualIg(shortcode, urlPost, headersBase) {
     const mediaId = shortcodeToMediaId(shortcode);
 
-    const headersBase = {
-        'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-        'Accept-Language': 'es-ES,es;q=0.9,en;q=0.8',
-        Referer: `https://www.instagram.com/p/${shortcode}/`,
-        ...(cookieHeader ? { Cookie: cookieHeader } : {})
-    };
-
-    // 1. Endpoint privado web /api/v1/media/{mediaId}/info/ usando cookies y csrftoken
+    // 1. Endpoint web privado /api/v1/media/{mediaId}/info/
     if (mediaId) {
         try {
             const controller = new AbortController();
@@ -177,8 +195,11 @@ async function obtenerImagenesPostInstagram(shortcode, urlPost) {
                     ...headersBase,
                     Accept: 'application/json',
                     'X-IG-App-ID': '936619743392459',
+                    'X-ASBD-ID': '129477',
+                    'X-IG-WWW-Claim': '0',
                     'X-Requested-With': 'XMLHttpRequest',
-                    ...(csrfToken ? { 'X-CSRFToken': csrfToken } : {})
+                    'Sec-Fetch-Site': 'same-origin',
+                    'Sec-Fetch-Mode': 'cors'
                 }
             });
             clearTimeout(timer);
@@ -192,11 +213,11 @@ async function obtenerImagenesPostInstagram(shortcode, urlPost) {
                 }
             }
         } catch {
-            // Continuar con respaldo HTML
+            // Continuar con HTML
         }
     }
 
-    // 2. Respaldo HTML: parsear bloques <script type="application/json" ... data-sjs>
+    // 2. HTML autenticado: bloques JSON embebidos (data-sjs / Polaris)
     try {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 18_000);
@@ -218,7 +239,15 @@ async function obtenerImagenesPostInstagram(shortcode, urlPost) {
         let match;
         while ((match = scriptRegex.exec(html)) !== null) {
             const contenido = match[1]?.trim();
-            if (!contenido || !contenido.includes('image_versions2')) continue;
+            if (
+                !contenido ||
+                (!contenido.includes('carousel_media') &&
+                    !contenido.includes('edge_sidecar_to_children') &&
+                    !contenido.includes('image_versions2') &&
+                    !contenido.includes('display_url'))
+            ) {
+                continue;
+            }
 
             try {
                 const parsed = JSON.parse(contenido);
@@ -231,7 +260,7 @@ async function obtenerImagenesPostInstagram(shortcode, urlPost) {
             }
         }
 
-        // 3. Último recurso: og:image (si no es el logo genérico de Instagram)
+        // 3. Respaldo og:image si no es el asset estático genérico de Instagram
         const ogMatch = html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i);
         if (ogMatch?.[1] && !ogMatch[1].includes('static.cdninstagram.com')) {
             return {
@@ -244,6 +273,55 @@ async function obtenerImagenesPostInstagram(shortcode, urlPost) {
     }
 
     return null;
+}
+
+async function obtenerImagenesPostInstagram(shortcode, urlPost, slideShortcodes = []) {
+    const cookieHeader = await construirHeaderCookie('ig', ['instagram.com']);
+    const csrfToken = await extraerValorCookie('ig', 'csrftoken', ['instagram.com']);
+
+    const headersBase = {
+        'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        'Accept-Language': 'es-ES,es;q=0.9,en;q=0.8',
+        Referer: `https://www.instagram.com/p/${shortcode}/`,
+        ...(csrfToken ? { 'X-CSRFToken': csrfToken } : {}),
+        ...(cookieHeader ? { Cookie: cookieHeader } : {})
+    };
+
+    // Intentar primero sobre el post principal
+    const principal = await obtenerPostIndividualIg(shortcode, urlPost, headersBase);
+    if (principal && principal.imagenes.length > 0) {
+        if (principal.imagenes.length > 1 || slideShortcodes.length <= 1) {
+            return principal;
+        }
+    }
+
+    // Si yt-dlp ya listó los shortcodes hijos del carrusel, consultar cada diapositiva (hasta 5)
+    if (slideShortcodes.length > 0) {
+        const urlsSlides = [];
+        let caption = principal?.caption || '';
+
+        for (const childCode of slideShortcodes.slice(0, MAX_IMAGES)) {
+            const childUrl = `https://www.instagram.com/p/${childCode}/`;
+            const childData = await obtenerPostIndividualIg(childCode, childUrl, headersBase);
+            if (childData?.imagenes?.[0]) {
+                urlsSlides.push(childData.imagenes[0]);
+                if (!caption && childData.caption) {
+                    caption = childData.caption;
+                }
+            }
+        }
+
+        if (urlsSlides.length > 0) {
+            return {
+                imagenes: [...new Set(urlsSlides)],
+                totalReal: Math.max(urlsSlides.length, slideShortcodes.length),
+                caption
+            };
+        }
+    }
+
+    return principal;
 }
 
 export const igCmd = {
@@ -301,8 +379,11 @@ export const igCmd = {
                     infoRaw = resMeta.stdout || '';
                 } catch (errMeta) {
                     if (esErrorSinVideoIg(errMeta)) {
-                        const packFotos = await obtenerImagenesPostInstagram(shortcode, url);
+                        const slideCodes = extraerShortcodesSlidesDesdeStderr(errMeta?.stderr, shortcode);
+                        const packFotos = await obtenerImagenesPostInstagram(shortcode, url, slideCodes);
+
                         if (packFotos && packFotos.imagenes.length > 0) {
+                            const totalImagenes = packFotos.totalReal || packFotos.imagenes.length;
                             const seleccion = packFotos.imagenes.slice(0, MAX_IMAGES);
                             const descargadas = [];
 
@@ -313,8 +394,8 @@ export const igCmd = {
 
                             if (descargadas.length > 0) {
                                 const notaExtra =
-                                    packFotos.imagenes.length > MAX_IMAGES
-                                        ? `\n\n_Nota: Esta publicación tiene ${packFotos.imagenes.length} imágenes; Neeko envió las primeras ${MAX_IMAGES}._`
+                                    totalImagenes > MAX_IMAGES
+                                        ? `\n\n_Nota: Esta publicación tiene ${totalImagenes} imágenes; Neeko envió las primeras ${MAX_IMAGES}._`
                                         : '';
                                 const caption = `${(packFotos.caption || 'Imagen de Instagram').slice(0, 900)}${notaExtra}`;
 
