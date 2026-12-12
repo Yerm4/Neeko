@@ -43,8 +43,8 @@ import { toVidCmd } from './tovid.js';
 import { gelbooruCmd } from './gelbooru.js';
 import { wallhavenCmd } from './wallhaven.js';
 import { zerochanCmd } from './zerochan.js';
-import { secretariaCmd } from './secretaria.js'
-import { ytpostCmd } from './ytpost.js'
+import { secretariaCmd } from './secretaria.js';
+import { ytpostCmd } from './ytpost.js';
 
 import { randomCmd } from './random.js';
 
@@ -111,7 +111,7 @@ export async function processCmd(ctx) {
         msg.participantAlt ||
         (!isGroup ? msg.key?.remoteJidAlt : null);
 
-    const cmdText = text.trim().split(/\s+/)[0];
+    const cmdText = text.trim().split(/\s+/)[0].toLowerCase();
     let cmd = cmdMap.get(cmdText);
 
     if (!cmd && isGroup && quotedMsgId) {
@@ -151,7 +151,6 @@ export async function processCmd(ctx) {
         return;
     }
 
-    // 1. Validación de quién envía el comando (Categoría A y Categoría B)
     if (cmd.onlyAuthorized || cmd.onlyBotAdmin) {
         const autorizado = await isAuthorized(
             sock,
@@ -168,7 +167,6 @@ export async function processCmd(ctx) {
         }
     }
 
-    // 2. Validación de rol admin real de Neeko en WhatsApp (solo Categoría B)
     if (cmd.onlyBotAdmin && isGroup) {
         const botEsAdmin = await isBotAdmin(sock, chatId);
         if (!botEsAdmin) {

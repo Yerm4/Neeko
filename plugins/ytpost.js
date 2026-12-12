@@ -137,7 +137,6 @@ function extraerMediaDeBackstagePost(post) {
     const attachment = post?.backstageAttachment || {};
     const urls = [];
 
-    // 1. Carrusel de múltiples imágenes (postMultiImageRenderer)
     const itemsCarrusel = attachment.postMultiImageRenderer?.images || [];
     for (const item of itemsCarrusel) {
         const thumbs = item?.backstageImageRenderer?.image?.thumbnails || [];
@@ -147,7 +146,6 @@ function extraerMediaDeBackstagePost(post) {
         }
     }
 
-    // 2. Imagen o GIF único (backstageImageRenderer)
     if (urls.length === 0 && attachment.backstageImageRenderer?.image?.thumbnails) {
         const thumbs = attachment.backstageImageRenderer.image.thumbnails;
         const mejor = thumbs[thumbs.length - 1]?.url;
@@ -156,7 +154,6 @@ function extraerMediaDeBackstagePost(post) {
         }
     }
 
-    // 3. Encuesta con imágenes (pollRenderer)
     if (urls.length === 0 && Array.isArray(attachment.pollRenderer?.choices)) {
         for (const choice of attachment.pollRenderer.choices) {
             const thumbs = choice?.image?.thumbnails || [];
@@ -180,11 +177,16 @@ async function obtenerPostComunidadYoutube(urlPost) {
         .filter(Boolean)
         .join('; ');
 
+    const urlConConsent = new URL(urlPost);
+    if (!urlConConsent.searchParams.has('ucbcb')) {
+        urlConConsent.searchParams.set('ucbcb', '1');
+    }
+
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 20_000);
 
     try {
-        const res = await fetch(urlPost, {
+        const res = await fetch(urlConConsent.toString(), {
             signal: controller.signal,
             redirect: 'follow',
             headers: {
@@ -269,7 +271,6 @@ export const ytpostCmd = {
                 .join('\n')
                 .slice(0, 880);
 
-            // Caso 1: Archivo único (imagen o GIF animado)
             if (postData.urls.length === 1) {
                 const unica = await descargarImagenBuffer(postData.urls[0], {
                     maxBytes: MAX_GIF_BYTES,
@@ -294,6 +295,11 @@ export const ytpostCmd = {
                         await asegurarVideoCompatibleWhatsApp(rutaGif, rutaMp4);
                         await fs.unlink(rutaGif).catch(() => {});
 
+                        const statMp4 = await fs.stat(rutaMp4);
+                        if (!statMp4.size) {
+                            throw new Error('Error convirtiendo GIF de YouTube a MP4');
+                        }
+
                         await actualizarPresenciaSegura(sock, chatId, 'paused');
                         await sock.sendMessage(
                             chatId,
@@ -317,7 +323,6 @@ export const ytpostCmd = {
                 return;
             }
 
-            // Caso 2: Carrusel de múltiples imágenes (hasta 5)
             const seleccion = postData.urls.slice(0, MAX_IMAGES);
             const descargadas = [];
 

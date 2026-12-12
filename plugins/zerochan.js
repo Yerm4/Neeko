@@ -3,8 +3,9 @@ import {
     marcarLeidoSeguro,
     actualizarPresenciaSegura
 } from '#core/response.js';
+import { normalizarImagenParaWhatsApp } from '#core/downloadErrors.js';
 
-const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 
 const ALIAS_ZEROCHAN = {
     miku: 'Hatsune Miku',
@@ -85,6 +86,7 @@ async function fetchZerochanJsonSeguro(initialUrl) {
 
     for (let hop = 0; hop < 4; hop++) {
         const res = await fetch(currentUrl, {
+            signal: AbortSignal.timeout(12_000),
             headers: getZerochanHeaders(),
             redirect: 'manual'
         });
@@ -127,7 +129,6 @@ async function fetchZerochanJsonSeguro(initialUrl) {
 async function buscarItemsZerochan(consultaOriginal) {
     const limpia = consultaOriginal.trim();
 
-    // Búsqueda vacía: tomar una página aleatoria del ranking popular de Zerochan
     if (!limpia) {
         const paginaAleatoria = Math.floor(Math.random() * 20) + 1;
         let data = await fetchZerochanJsonSeguro(
@@ -223,26 +224,33 @@ export const zerochanCmd = {
                 elegido?.thumbnail
             ].filter(Boolean);
 
-            let bufferValido = null;
-            let mimetypeValido = null;
+            let imagenFinal = null;
 
             for (const url of [...new Set(candidatosUrl)]) {
                 try {
                     const resImg = await fetch(url, {
+                        signal: AbortSignal.timeout(15_000),
                         headers: {
                             ...getZerochanHeaders(),
-                            Accept: 'image/*,*/*;q=0.8'
+                            Accept: 'image/jpeg,image/png,image/*;q=0.8'
                         }
                     });
                     if (!resImg.ok) continue;
+
+                    const contentLength = Number(resImg.headers.get('content-length'));
+                    if (Number.isFinite(contentLength) && contentLength > MAX_IMAGE_BYTES) {
+                        continue;
+                    }
 
                     const buf = Buffer.from(await resImg.arrayBuffer());
                     if (buf.length > MAX_IMAGE_BYTES) continue;
 
                     const mime = detectarMimetypeYValidez(buf);
-                    if (mime) {
-                        bufferValido = buf;
-                        mimetypeValido = mime;
+                    if (!mime) continue;
+
+                    const normalizada = await normalizarImagenParaWhatsApp(buf, mime);
+                    if (normalizada) {
+                        imagenFinal = normalizada;
                         break;
                     }
                 } catch {
@@ -250,7 +258,7 @@ export const zerochanCmd = {
                 }
             }
 
-            if (!bufferValido || !mimetypeValido) {
+            if (!imagenFinal) {
                 throw new Error(`No se pudo descargar ninguna variante válida para ID ${elegido.id}`);
             }
 
@@ -260,8 +268,8 @@ export const zerochanCmd = {
             await sock.sendMessage(
                 chatId,
                 {
-                    image: bufferValido,
-                    mimetype: mimetypeValido,
+                    image: imagenFinal.buffer,
+                    mimetype: imagenFinal.mimetype,
                     caption: `🎨 *Zerochan* | 🆔 ${elegido.id}\n🏷️ ${etiquetaMostrar}`
                 },
                 { quoted: msg }

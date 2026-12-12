@@ -6,8 +6,9 @@ import {
 } from '#core/response.js';
 import { isAuthorized, responderNoAutorizado } from '#core/permisos.js';
 import { isGroupNsfwEnabled, setGroupNsfwEnabled } from '#core/database.js';
+import { normalizarImagenParaWhatsApp } from '#core/downloadErrors.js';
 
-const MAX_DIRECT_IMAGE_BYTES = 8 * 1024 * 1024;
+const MAX_DIRECT_IMAGE_BYTES = 20 * 1024 * 1024;
 
 function generarSeed() {
     const chars = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
@@ -41,10 +42,6 @@ function detectarMimetypeYValidez(buffer) {
     return null;
 }
 
-/**
- * Función terciaria para Wallhaven en modo SFW:
- * Alterna entre purity=100 (solo SFW, 70%) y purity=110 (SFW + Sketchy, 30%).
- */
 function obtenerPuritiesSfw() {
     return Math.random() < 0.7 ? ['100', '110'] : ['110', '100'];
 }
@@ -71,7 +68,10 @@ async function consultarWallhaven({ query, categories, purity, apiKey }) {
         headers['X-API-Key'] = apiKey;
     }
 
-    const res = await fetch(endpoint, { headers });
+    const res = await fetch(endpoint, {
+        signal: AbortSignal.timeout(12_000),
+        headers
+    });
     if (res.status === 401) {
         throw new Error('WALLHAVEN_INVALID_KEY');
     }
@@ -97,12 +97,10 @@ export const wallhavenCmd = {
         const { sock, msg, chatId, rawText, senderId, senderAlt, senderIdentities } = ctx;
         const apiKey = (SETTINGS.wallhaven?.apiKey || process.env.WALLHAVEN_API_KEY || '').trim();
 
-        const isGroup = Boolean(chatId.endsWith('@g.us'));
         const baseText = rawText.replace(/^!(?:wallhaven|wh)\s*/i, '').trim();
         const subCmd = baseText.toLowerCase();
 
         if (subCmd === 'nsfw' || subCmd === 'sfw' || subCmd === 'estado' || subCmd === 'status') {
-
             const autorizado = await isAuthorized(
                 sock,
                 chatId,
@@ -231,12 +229,21 @@ export const wallhavenCmd = {
                 : elegido.thumbs?.original || elegido.thumbs?.large || elegido.path;
 
             const resImg = await fetch(urlDescarga, {
+                signal: AbortSignal.timeout(15_000),
                 headers: { 'User-Agent': 'NeekoBot/1.0' }
             });
             const bufferImg = Buffer.from(await resImg.arrayBuffer());
-            const mimetypeDetectado = detectarMimetypeYValidez(bufferImg);
+            const mimetypeDetectado =
+                bufferImg.length <= MAX_DIRECT_IMAGE_BYTES
+                    ? detectarMimetypeYValidez(bufferImg)
+                    : null;
 
-            if (!resImg.ok || !mimetypeDetectado) {
+            const imagenFinal =
+                resImg.ok && mimetypeDetectado
+                    ? await normalizarImagenParaWhatsApp(bufferImg, mimetypeDetectado)
+                    : null;
+
+            if (!imagenFinal) {
                 throw new Error(`No se pudo descargar una imagen válida desde Wallhaven (${resImg.status})`);
             }
 
@@ -251,8 +258,8 @@ export const wallhavenCmd = {
             await sock.sendMessage(
                 chatId,
                 {
-                    image: bufferImg,
-                    mimetype: mimetypeDetectado,
+                    image: imagenFinal.buffer,
+                    mimetype: imagenFinal.mimetype,
                     caption: `🆔 ${elegido.id} | ${etiquetaPureza}\n📐 ${elegido.resolution || 'HD'} | 🔍 ${queryLimpia || 'Aleatorio'}`
                 },
                 { quoted: msg }

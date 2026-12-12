@@ -6,7 +6,9 @@ import {
 } from '#core/response.js';
 import { isAuthorized, responderNoAutorizado } from '#core/permisos.js';
 import { isGroupNsfwEnabled, setGroupNsfwEnabled } from '#core/database.js';
+import { normalizarImagenParaWhatsApp } from '#core/downloadErrors.js';
 
+const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 const EXTENSIONES_IMAGEN = ['.jpg', '.jpeg', '.png', '.webp'];
 
 const ALIAS_SERIES = {
@@ -65,10 +67,6 @@ function detectarMimetypeYValidez(buffer) {
     return null;
 }
 
-/**
- * Función terciaria para modo SFW:
- * Alterna entre rating:general (70%) y rating:sensitive (30%) con respaldo mutuo.
- */
 function obtenerOrdenRatingsSfw() {
     return Math.random() < 0.5
         ? ['rating:general', 'rating:sensitive']
@@ -102,6 +100,7 @@ async function resolverEtiquetaUnica(termino, apiKey, userId) {
         }).toString();
 
         const res = await fetch(endpoint, {
+            signal: AbortSignal.timeout(10_000),
             headers: {
                 'User-Agent': 'Mozilla/5.0',
                 Referer: 'https://gelbooru.com/'
@@ -184,6 +183,7 @@ async function consultarPostsGelbooru(tags, apiKey, userId) {
     }).toString();
 
     const resApi = await fetch(endpoint, {
+        signal: AbortSignal.timeout(12_000),
         headers: {
             'User-Agent': 'Mozilla/5.0',
             Referer: 'https://gelbooru.com/'
@@ -214,13 +214,10 @@ export const gelbooruCmd = {
             return;
         }
 
-        const isGroup = Boolean(chatId.endsWith('@g.us'));
         const baseText = rawText.replace(/^!(?:gelbooru|gb)\s*/i, '').trim();
         const subCmd = baseText.toLowerCase();
 
-        // Subcomandos de control SFW / NSFW
         if (subCmd === 'nsfw' || subCmd === 'sfw' || subCmd === 'estado' || subCmd === 'status') {
-
             const autorizado = await isAuthorized(
                 sock,
                 chatId,
@@ -312,40 +309,61 @@ export const gelbooruCmd = {
                 return;
             }
 
-            const elegido = soloImagenes[Math.floor(Math.random() * soloImagenes.length)];
+            const candidatos = [...soloImagenes].sort(() => Math.random() - 0.5).slice(0, 4);
+            let imagenFinal = null;
+            let elegido = candidatos[0];
 
-            const resImg = await fetch(elegido.file_url, {
-                headers: {
-                    'User-Agent': 'Mozilla/5.0',
-                    Referer: 'https://gelbooru.com/'
+            for (const cand of candidatos) {
+                const urlDescarga =
+                    cand.sample_url && esImagenSoportada(cand.sample_url)
+                        ? cand.sample_url
+                        : cand.file_url;
+
+                try {
+                    const resImg = await fetch(urlDescarga, {
+                        signal: AbortSignal.timeout(15_000),
+                        headers: {
+                            'User-Agent': 'Mozilla/5.0',
+                            Referer: 'https://gelbooru.com/'
+                        }
+                    });
+                    if (!resImg.ok) continue;
+
+                    const contentLength = Number(resImg.headers.get('content-length'));
+                    if (Number.isFinite(contentLength) && contentLength > MAX_IMAGE_BYTES) {
+                        continue;
+                    }
+
+                    const bufferImg = Buffer.from(await resImg.arrayBuffer());
+                    if (bufferImg.length > MAX_IMAGE_BYTES) continue;
+
+                    const mimetypeDetectado = detectarMimetypeYValidez(bufferImg);
+                    if (!mimetypeDetectado) continue;
+
+                    const normalizada = await normalizarImagenParaWhatsApp(
+                        bufferImg,
+                        mimetypeDetectado
+                    );
+                    if (normalizada) {
+                        imagenFinal = normalizada;
+                        elegido = cand;
+                        break;
+                    }
+                } catch {
+                    // Probar siguiente candidato
                 }
-            });
+            }
 
-            const contentType = resImg.headers.get('content-type') || '';
-            const bufferImg = Buffer.from(await resImg.arrayBuffer());
-            const mimetypeDetectado = detectarMimetypeYValidez(bufferImg);
-
-            console.log('[Gelbooru img debug]', {
-                id: elegido.id,
-                url: elegido.file_url,
-                status: resImg.status,
-                contentType,
-                bytes: bufferImg.length,
-                mimetypeDetectado
-            });
-
-            if (!resImg.ok || !mimetypeDetectado) {
-                throw new Error(
-                    `Archivo inválido o corrupto (status=${resImg.status}, contentType=${contentType}, bytes=${bufferImg.length})`
-                );
+            if (!imagenFinal) {
+                throw new Error('No se pudo descargar ninguna imagen válida de Gelbooru');
             }
 
             await actualizarPresenciaSegura(sock, chatId, 'paused');
             await sock.sendMessage(
                 chatId,
                 {
-                    image: bufferImg,
-                    mimetype: mimetypeDetectado,
+                    image: imagenFinal.buffer,
+                    mimetype: imagenFinal.mimetype,
                     caption: `🆔 ${elegido.id} | ⭐ ${elegido.score ?? 0}\n🏷️ ${tagsFinales}`
                 },
                 { quoted: msg }

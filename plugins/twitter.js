@@ -13,6 +13,7 @@ import { ejecutarEnColaDescarga } from '#core/downloadQueue.js';
 import {
     obtenerArgsCookies,
     descargarImagenBuffer,
+    ejecutarGalleryDl,
     enviarAlbumImagenes,
     manejarErrorDescarga
 } from '#core/downloadErrors.js';
@@ -238,7 +239,7 @@ export const twitterCmd = {
 
             const metaTweet = await inspeccionarTweet(tweetId);
 
-            // 1. Fotos: ligeras y sin ffmpeg, salen directo en álbum
+            // 1. Fotos públicas: ligeras y sin ffmpeg, salen directo en álbum
             if (metaTweet.imagenes.length > 0) {
                 const descargadas = [];
                 for (const imgUrl of metaTweet.imagenes) {
@@ -259,19 +260,92 @@ export const twitterCmd = {
                 }
             }
 
-            // 2. Video o GIF: entra en la cola global
+            // 2. Cola global: respaldo gallery-dl para tweets protegidos/+18 o descarga de video con yt-dlp
             await ejecutarEnColaDescarga(async () => {
                 await fs.mkdir(TEMP_DIR, { recursive: true });
                 const cookiesArgs = await obtenerArgsCookies('x');
+
+                // Si fxtwitter/syndication no devolvieron media (p. ej. +18/NSFW), intentar gallery-dl con cookies
+                if (metaTweet.imagenes.length === 0 && metaTweet.totalVideos === 0) {
+                    try {
+                        const gdl = await ejecutarGalleryDl(url, {
+                            plataforma: 'x',
+                            prefix: 'x_gdl',
+                            maxItems: MAX_IMAGES,
+                            maxSizeMb: MAX_SIZE_MB,
+                            timeoutMs: 60_000
+                        });
+
+                        if (gdl.imagenes.length > 0) {
+                            for (const vidPath of gdl.videos) {
+                                await fs.unlink(vidPath).catch(() => {});
+                            }
+                            const caption = (limpiarTextoTweet(gdl.caption) || 'Imagen de X').slice(0, 900);
+                            await actualizarPresenciaSegura(sock, chatId, 'paused');
+                            await enviarAlbumImagenes(sock, chatId, msg, gdl.imagenes, caption);
+                            return;
+                        }
+
+                        if (gdl.videos.length > 0) {
+                            const rutaBruta = gdl.videos[0];
+                            for (const extraVid of gdl.videos.slice(1)) {
+                                await fs.unlink(extraVid).catch(() => {});
+                            }
+
+                            const rutaNorm = path.join(TEMP_DIR, `${idArchivo}_wa.mp4`);
+                            try {
+                                const { hasAudio } = await asegurarVideoCompatibleWhatsApp(
+                                    rutaBruta,
+                                    rutaNorm
+                                );
+                                await fs.unlink(rutaBruta).catch(() => {});
+                                const statVid = await fs.stat(rutaNorm);
+
+                                if (statVid.size > 0 && statVid.size <= MAX_SIZE_BYTES) {
+                                    const esGif = !hasAudio;
+                                    const caption = (
+                                        limpiarTextoTweet(gdl.caption) ||
+                                        (esGif ? 'GIF de X' : 'Video de X')
+                                    ).slice(0, 120);
+
+                                    await actualizarPresenciaSegura(sock, chatId, 'paused');
+                                    await sock.sendMessage(
+                                        chatId,
+                                        {
+                                            video: { url: rutaNorm },
+                                            mimetype: 'video/mp4',
+                                            gifPlayback: esGif,
+                                            caption
+                                        },
+                                        {
+                                            quoted: msg,
+                                            mediaUploadTimeoutMs: 180_000
+                                        }
+                                    );
+                                    return;
+                                }
+                            } finally {
+                                await fs.unlink(rutaBruta).catch(() => {});
+                            }
+                        }
+                    } catch (gdlErr) {
+                        if (gdlErr?.code !== 'ENOENT') {
+                            console.warn('[X] Respaldo gallery-dl sin resultados:', gdlErr?.message || gdlErr);
+                        }
+                    }
+                }
 
                 const { stdout: infoRaw } = await execFileAsync(
                     'yt-dlp',
                     [
                         ...cookiesArgs,
-                        '--playlist-items', '1',
+                        '--playlist-items',
+                        '1',
                         '--no-warnings',
-                        '--socket-timeout', '30',
-                        '--print', '%(duration)s\t%(filesize,filesize_approx)s\t%(title)s',
+                        '--socket-timeout',
+                        '30',
+                        '--print',
+                        '%(duration)s\t%(filesize,filesize_approx)s\t%(title)s',
                         url
                     ],
                     { timeout: 60_000, maxBuffer: 10 * 1024 * 1024 }
@@ -309,12 +383,18 @@ export const twitterCmd = {
                     'yt-dlp',
                     [
                         ...cookiesArgs,
-                        '--playlist-items', '1',
-                        '--socket-timeout', '30',
-                        '--max-filesize', `${MAX_SIZE_MB}M`,
-                        '-f', 'bestvideo[height<=720][vcodec^=avc]+bestaudio[acodec^=mp4a]/best[height<=720][vcodec^=avc][acodec^=mp4a]/bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best[height<=720]/best',
-                        '--merge-output-format', 'mp4',
-                        '-o', plantillaSalida,
+                        '--playlist-items',
+                        '1',
+                        '--socket-timeout',
+                        '30',
+                        '--max-filesize',
+                        `${MAX_SIZE_MB}M`,
+                        '-f',
+                        'bestvideo[height<=720][vcodec^=avc]+bestaudio[acodec^=mp4a]/best[height<=720][vcodec^=avc][acodec^=mp4a]/bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best[height<=720]/best',
+                        '--merge-output-format',
+                        'mp4',
+                        '-o',
+                        plantillaSalida,
                         url
                     ],
                     { timeout: 120_000, maxBuffer: 10 * 1024 * 1024 }

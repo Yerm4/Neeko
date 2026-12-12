@@ -74,8 +74,10 @@ async function obtenerCarruselTiktok(urlObjetivo) {
         const res = await fetch(apiUrl, {
             signal: controller.signal,
             headers: {
-                'User-Agent': 'Mozilla/5.0 (compatible; NeekoBot/1.0)',
-                Accept: 'application/json'
+                'User-Agent':
+                    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+                Accept: 'application/json',
+                Referer: 'https://www.tikwm.com/'
             }
         });
 
@@ -130,7 +132,6 @@ export const tiktokCmd = {
 
             urlObjetivo = await resolverUrlFinal(urlInicial);
 
-            // 1. Carrusel de fotos de TikTok (ligero, sin ffmpeg)
             if (esCarruselFotoTiktok(urlObjetivo)) {
                 const carrusel = await obtenerCarruselTiktok(urlObjetivo);
                 if (!carrusel || carrusel.imagenes.length === 0) {
@@ -167,7 +168,6 @@ export const tiktokCmd = {
                 return;
             }
 
-            // 2. Video de TikTok en cola global
             await ejecutarEnColaDescarga(async () => {
                 await fs.mkdir(TEMP_DIR, { recursive: true });
 
@@ -197,7 +197,9 @@ export const tiktokCmd = {
                 );
 
                 const archivos = await fs.readdir(TEMP_DIR);
-                const archivoDescargado = archivos.find((f) => f.startsWith(`${idArchivo}.`));
+                const archivoDescargado = archivos.find(
+                    (f) => f.startsWith(`${idArchivo}.`) && !f.includes('_wa.')
+                );
 
                 if (!archivoDescargado) {
                     await actualizarPresenciaSegura(sock, chatId, 'paused');

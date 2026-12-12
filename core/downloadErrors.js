@@ -1,5 +1,8 @@
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import os from 'node:os';
 import crypto from 'node:crypto';
 import {
     proto,
@@ -10,7 +13,12 @@ import { SETTINGS } from '#config/settings.js';
 import { safelyResponse } from '#core/response.js';
 import { ColaDescargasLlenaError } from '#core/downloadQueue.js';
 
+const execFileAsync = promisify(execFile);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const TEMP_IMG_DIR = path.join(os.tmpdir(), 'neeko-ytdlp');
+
+const EXT_IMAGENES = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif']);
+const EXT_VIDEOS = new Set(['.mp4', '.mov', '.webm', '.mkv', '.m4v']);
 
 const RUTAS_RESPALDO_COOKIES = {
     fb: ['config/cookies/fb_cookies.txt', 'fb_cookies.txt'],
@@ -181,6 +189,44 @@ export async function extraerValorCookie(plataforma, nombreCookie, dominiosFiltr
     return null;
 }
 
+export async function normalizarImagenParaWhatsApp(buffer, mimetype) {
+    const mimeNorm = String(mimetype || '').toLowerCase().trim();
+    if (mimeNorm === 'image/jpeg' || mimeNorm === 'image/jpg' || mimeNorm === 'image/png') {
+        return {
+            buffer,
+            mimetype: mimeNorm === 'image/jpg' ? 'image/jpeg' : mimeNorm
+        };
+    }
+
+    const idTmp = `img_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const rutaIn = path.join(TEMP_IMG_DIR, `${idTmp}.in`);
+    const rutaOut = path.join(TEMP_IMG_DIR, `${idTmp}.jpg`);
+
+    try {
+        await fs.mkdir(TEMP_IMG_DIR, { recursive: true });
+        await fs.writeFile(rutaIn, buffer);
+        await execFileAsync(
+            'ffmpeg',
+            ['-y', '-i', rutaIn, '-frames:v', '1', '-q:v', '2', rutaOut],
+            { timeout: 20_000 }
+        );
+        const jpgBuffer = await fs.readFile(rutaOut);
+        if (jpgBuffer.length > 0) {
+            return {
+                buffer: jpgBuffer,
+                mimetype: 'image/jpeg'
+            };
+        }
+    } catch (err) {
+        console.warn('[Imagen] No se pudo convertir formato a JPEG:', err?.message || err);
+    } finally {
+        await fs.unlink(rutaIn).catch(() => {});
+        await fs.unlink(rutaOut).catch(() => {});
+    }
+
+    return null;
+}
+
 export async function descargarImagenBuffer(
     rawUrl,
     { headers = {}, maxBytes = 15 * 1024 * 1024, timeoutMs = 15_000 } = {}
@@ -194,27 +240,161 @@ export async function descargarImagenBuffer(
             headers: {
                 'User-Agent':
                     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+                Accept: 'image/jpeg,image/png,image/*;q=0.8',
                 ...headers
             }
         });
 
         if (!res.ok) return null;
 
-        const contentType = res.headers.get('content-type') || 'image/jpeg';
+        const contentLength = Number(res.headers.get('content-length'));
+        if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+            return null;
+        }
+
+        const contentType = (res.headers.get('content-type') || 'image/jpeg').split(';')[0].trim();
         if (!contentType.startsWith('image/')) return null;
 
         const arrayBuf = await res.arrayBuffer();
         const buffer = Buffer.from(arrayBuf);
         if (!buffer.length || buffer.length > maxBytes) return null;
 
-        return {
-            buffer,
-            mimetype: contentType.split(';')[0].trim()
-        };
+        if (contentType === 'image/gif') {
+            return { buffer, mimetype: 'image/gif' };
+        }
+
+        return await normalizarImagenParaWhatsApp(buffer, contentType);
     } catch {
         return null;
     } finally {
         clearTimeout(timer);
+    }
+}
+
+export async function ejecutarGalleryDl(
+    url,
+    {
+        plataforma = 'desconocida',
+        prefix = 'gdl',
+        maxItems = 5,
+        maxSizeMb = 25,
+        timeoutMs = 90_000
+    } = {}
+) {
+    const idJob = `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const jobDir = path.join(TEMP_IMG_DIR, idJob);
+    const maxBytes = maxSizeMb * 1024 * 1024;
+    const argsCookies = await obtenerArgsCookies(plataforma);
+
+    const videosExportados = [];
+
+    try {
+        await fs.mkdir(jobDir, { recursive: true });
+
+        await execFileAsync(
+            'gallery-dl',
+            [
+                ...argsCookies,
+                '--no-mtime',
+                '--range',
+                `1-${maxItems}`,
+                '--filesize-max',
+                `${maxSizeMb}M`,
+                '--write-info-json',
+                '--retries',
+                '2',
+                '--http-timeout',
+                '20',
+                '-D',
+                jobDir,
+                url
+            ],
+            { timeout: timeoutMs, maxBuffer: 10 * 1024 * 1024 }
+        );
+
+        const entradas = await fs.readdir(jobDir);
+        const metadatos = [];
+        for (const nombre of entradas) {
+            if (!nombre.endsWith('.json')) continue;
+            const st = await fs.stat(path.join(jobDir, nombre)).catch(() => null);
+            if (st?.isFile()) {
+                metadatos.push({ nombre, mtimeMs: st.mtimeMs });
+            }
+        }
+        metadatos.sort((a, b) => a.mtimeMs - b.mtimeMs);
+
+        let caption = '';
+        for (const { nombre } of metadatos) {
+            if (nombre.endsWith('.json')) {
+                try {
+                    const rawJson = await fs.readFile(path.join(jobDir, nombre), 'utf8');
+                    const parsed = JSON.parse(rawJson);
+                    const texto =
+                        parsed?.caption ||
+                        parsed?.description ||
+                        parsed?.content ||
+                        parsed?.title ||
+                        '';
+                    if (typeof texto === 'string' && texto.trim()) {
+                        caption = texto.trim();
+                        break;
+                    }
+                } catch {
+                    // Ignorar JSON malformado
+                }
+            }
+        }
+
+        const imagenes = [];
+        for (const { nombre } of metadatos) {
+            if (nombre.endsWith('.json') || nombre.endsWith('.part')) continue;
+
+            const rutaCompleta = path.join(jobDir, nombre);
+            const ext = path.extname(nombre).toLowerCase();
+            const stat = await fs.stat(rutaCompleta).catch(() => null);
+            if (!stat || !stat.isFile() || stat.size === 0 || stat.size > maxBytes) continue;
+
+            if (EXT_IMAGENES.has(ext)) {
+                const buffer = await fs.readFile(rutaCompleta);
+                if (ext === '.gif') {
+                    imagenes.push({ buffer, mimetype: 'image/gif' });
+                } else {
+                    const mimeOrigen =
+                        ext === '.png'
+                            ? 'image/png'
+                            : ext === '.webp'
+                              ? 'image/webp'
+                              : 'image/jpeg';
+                    const normalizada = await normalizarImagenParaWhatsApp(buffer, mimeOrigen);
+                    if (normalizada) {
+                        imagenes.push(normalizada);
+                    }
+                }
+            } else if (EXT_VIDEOS.has(ext)) {
+                const rutaExportada = path.join(
+                    TEMP_IMG_DIR,
+                    `${idJob}_vid_${videosExportados.length}${ext}`
+                );
+                await fs.rename(rutaCompleta, rutaExportada);
+                videosExportados.push(rutaExportada);
+            }
+        }
+
+        return {
+            imagenes,
+            videos: videosExportados,
+            caption
+        };
+    } catch (err) {
+        for (const vidPath of videosExportados) {
+            await fs.unlink(vidPath).catch(() => {});
+        }
+        if (err?.code === 'ENOENT') {
+            console.warn('[gallery-dl] Binario no encontrado en PATH (pip install -U gallery-dl)');
+        }
+        throw err;
+    } finally {
+        await fs.rm(jobDir, { recursive: true, force: true }).catch(() => {});
     }
 }
 
@@ -386,6 +566,8 @@ export function clasificarErrorDescarga(error) {
         textoCrudo.includes('registered users') ||
         textoCrudo.includes('age-restricted') ||
         textoCrudo.includes('login required') ||
+        textoCrudo.includes('loginrequired') ||
+        textoCrudo.includes('authenticationerror') ||
         textoCrudo.includes('sign in to confirm') ||
         textoCrudo.includes('use --cookies') ||
         textoCrudo.includes('authentication') ||
@@ -406,18 +588,20 @@ export function clasificarErrorDescarga(error) {
         textoCrudo.includes('no video could be found') ||
         textoCrudo.includes('no video found') ||
         textoCrudo.includes('there is no video in this post') ||
-        textoCrudo.includes('no video formats found')
+        textoCrudo.includes('no video formats found') ||
+        textoCrudo.includes('no suitable extractor')
     ) {
         return {
             tipo: 'sin_media',
             mensajeUsuario:
-                '¡Oye! Neeko no encontró ningún video o imagen descargable en ese enlace (puede que el formato haya cambiado o necesite actualizar `yt-dlp`).'
+                '¡Oye! Neeko no encontró ningún video o imagen descargable en ese enlace (puede que sea privado o el enlace no sea válido).'
         };
     }
 
     if (
         textoCrudo.includes('404') ||
         textoCrudo.includes('not found') ||
+        textoCrudo.includes('notfounderror') ||
         textoCrudo.includes('unavailable') ||
         textoCrudo.includes('not available') ||
         textoCrudo.includes('does not exist') ||

@@ -1,6 +1,9 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import fs from 'node:fs/promises';
+import { createWriteStream } from 'node:fs';
+import { Readable, Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import path from 'node:path';
 import os from 'node:os';
 import {
@@ -162,7 +165,6 @@ function buscarUrlVideoEnHtml(html) {
         }
     }
 
-    // Respaldo de versión móvil: /video_redirect/?src=...
     const redirectMatch = html.match(/\/video_redirect\/\?src=([^"'&]+)/i);
     if (redirectMatch?.[1]) {
         try {
@@ -247,12 +249,10 @@ async function extraerMediaDesdeHtmlFacebook(urlPost, soloVideo = false) {
         }
     }
 
-    // Si el enlace era explícitamente de video (/share/v/, /reel/, /watch/, /videos/), NO extraer miniaturas
     if (soloVideo || !htmlPrincipal) {
         return null;
     }
 
-    // Solo para posts de fotos (/share/p/, /posts/, /photo/): extraer fotos adjuntas del post, nunca del feed
     const candidatos = [];
     for (const m of htmlPrincipal.matchAll(/"photo_image"\s*:\s*\{\s*"uri"\s*:\s*"(https:[^"]+scontent[^"]+)"/g)) {
         candidatos.push(decodificarUrlJsonFb(m[1]));
@@ -302,14 +302,30 @@ async function descargarVideoDirectoFb(videoUrl, rutaDestino) {
             }
         });
 
-        if (!res.ok) return false;
-        const arrayBuf = await res.arrayBuffer();
-        const buffer = Buffer.from(arrayBuf);
-        if (!buffer.length || buffer.length > MAX_SIZE_BYTES) return false;
+        if (!res.ok || !res.body) return false;
 
-        await fs.writeFile(rutaDestino, buffer);
-        return true;
+        const contentLength = Number(res.headers.get('content-length'));
+        if (Number.isFinite(contentLength) && contentLength > MAX_SIZE_BYTES) {
+            controller.abort();
+            return false;
+        }
+
+        let descargados = 0;
+        const limitador = new Transform({
+            transform(chunk, _encoding, callback) {
+                descargados += chunk.length;
+                if (descargados > MAX_SIZE_BYTES) {
+                    callback(new Error('MAX_SIZE_EXCEEDED'));
+                    return;
+                }
+                callback(null, chunk);
+            }
+        });
+
+        await pipeline(Readable.fromWeb(res.body), limitador, createWriteStream(rutaDestino));
+        return descargados > 0;
     } catch {
+        await fs.unlink(rutaDestino).catch(() => {});
         return false;
     } finally {
         clearTimeout(timer);
@@ -477,7 +493,9 @@ export const fbCmd = {
                 );
 
                 const archivos = await fs.readdir(TEMP_DIR);
-                const archivoDescargado = archivos.find((f) => f.startsWith(`${idArchivo}.`));
+                const archivoDescargado = archivos.find(
+                    (f) => f.startsWith(`${idArchivo}.`) && !f.includes('_wa.')
+                );
 
                 if (!archivoDescargado) {
                     await actualizarPresenciaSegura(sock, chatId, 'paused');
