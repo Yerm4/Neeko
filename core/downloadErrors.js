@@ -87,6 +87,46 @@ export async function construirHeaderCookie(plataforma, dominiosFiltro = []) {
     }
 }
 
+export async function extraerValorCookie(plataforma, nombreCookie, dominiosFiltro = []) {
+    const ruta = await resolverRutaCookies(plataforma);
+    if (!ruta) return null;
+
+    try {
+        const contenido = await fs.readFile(ruta, 'utf8');
+        const ahoraSec = Math.floor(Date.now() / 1000);
+
+        for (const linea of contenido.split(/\r?\n/)) {
+            const limpia = linea.trim();
+            if (!limpia || limpia.startsWith('#')) continue;
+
+            const partes = limpia.split('\t');
+            if (partes.length < 7) continue;
+
+            const [domain, , , , expiresRaw, name, value] = partes;
+            if (name !== nombreCookie) continue;
+
+            const expires = Number(expiresRaw);
+            if (Number.isFinite(expires) && expires > 0 && expires < ahoraSec) {
+                continue;
+            }
+
+            if (dominiosFiltro.length > 0) {
+                const domNorm = domain.replace(/^\./, '').toLowerCase();
+                const coincide = dominiosFiltro.some(
+                    (d) => domNorm === d || domNorm.endsWith(`.${d}`)
+                );
+                if (!coincide) continue;
+            }
+
+            return value || null;
+        }
+    } catch {
+        // Ignorar
+    }
+
+    return null;
+}
+
 export async function descargarImagenBuffer(
     rawUrl,
     { headers = {}, maxBytes = 15 * 1024 * 1024, timeoutMs = 15_000 } = {}
@@ -227,6 +267,20 @@ export async function enviarAlbumImagenes(sock, chatId, msg, descargadas, captio
     }
 }
 
+function obtenerTextoErrorLimpio(error) {
+    // Eliminar la línea "Command failed: yt-dlp ... --socket-timeout 30 ..." para evitar falsos positivos con CLI flags
+    const msgSinComando = String(error?.message || '').replace(/^Command failed:[^\n]*\n?/i, '');
+    return [
+        error?.signal,
+        error?.code,
+        error?.stderr,
+        msgSinComando
+    ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+}
+
 export function clasificarErrorDescarga(error) {
     if (error instanceof ColaDescargasLlenaError) {
         return {
@@ -243,23 +297,17 @@ export function clasificarErrorDescarga(error) {
         };
     }
 
-    const textoCrudo = [
-        error?.signal,
-        error?.code,
-        error?.stderr,
-        error?.message
-    ]
-        .filter(Boolean)
-        .join(' ')
-        .toLowerCase();
+    const textoCrudo = obtenerTextoErrorLimpio(error);
 
     if (
         error?.killed ||
         error?.signal === 'SIGTERM' ||
-        textoCrudo.includes('sigterm') ||
+        error?.code === 'ETIMEDOUT' ||
+        error?.code === 'ESOCKETTIMEDOUT' ||
         textoCrudo.includes('timed out') ||
-        textoCrudo.includes('timeout') ||
-        textoCrudo.includes('etimedout') ||
+        textoCrudo.includes('read timeout') ||
+        textoCrudo.includes('connect timeout') ||
+        textoCrudo.includes('socket timeout') ||
         textoCrudo.includes('econnreset')
     ) {
         return {
@@ -288,6 +336,7 @@ export function clasificarErrorDescarga(error) {
         textoCrudo.includes('sign in to confirm') ||
         textoCrudo.includes('use --cookies') ||
         textoCrudo.includes('authentication') ||
+        textoCrudo.includes('checkpoint') ||
         textoCrudo.includes('private') ||
         textoCrudo.includes('not authorized') ||
         textoCrudo.includes('401') ||
@@ -309,7 +358,7 @@ export function clasificarErrorDescarga(error) {
         return {
             tipo: 'sin_media',
             mensajeUsuario:
-                '¡Oye! Ese enlace no tiene ningún video ni imagen descargable (parece ser solo texto) y Neeko no puede guardarlo.'
+                '¡Oye! Neeko no encontró ningún video o imagen descargable en ese enlace (puede que el formato haya cambiado o necesite actualizar `yt-dlp`).'
         };
     }
 
@@ -386,7 +435,7 @@ export async function manejarErrorDescarga(
 
         if (clasificado.tipo === 'auth_requerida') {
             console.warn(
-                `[Cookies ${plataforma.toUpperCase()}] Posible sesión vencida o faltante en config/cookies/.`
+                `[Cookies ${plataforma.toUpperCase()}] Posible sesión vencida, checkpoint o archivo faltante en config/cookies/.`
             );
         }
     }

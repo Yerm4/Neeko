@@ -13,6 +13,7 @@ import { ejecutarEnColaDescarga } from '#core/downloadQueue.js';
 import {
     obtenerArgsCookies,
     construirHeaderCookie,
+    extraerValorCookie,
     descargarImagenBuffer,
     enviarAlbumImagenes,
     manejarErrorDescarga
@@ -53,6 +54,21 @@ function analizarUrlInstagram(urlStr) {
     }
 }
 
+function shortcodeToMediaId(shortcode) {
+    if (!shortcode || typeof shortcode !== 'string') return null;
+    const limpio = shortcode.slice(0, 11);
+    const alfabeto = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+    let id = 0n;
+
+    for (const ch of limpio) {
+        const idx = alfabeto.indexOf(ch);
+        if (idx === -1) return null;
+        id = id * 64n + BigInt(idx);
+    }
+
+    return id > 0n ? id.toString() : null;
+}
+
 function esErrorSinVideoIg(error) {
     const detalle = `${error?.stderr || ''} ${error?.message || ''}`.toLowerCase();
     return (
@@ -71,98 +87,157 @@ function extraerMejorCandidatoIg(item) {
     return ordenados[0]?.url || null;
 }
 
-async function obtenerImagenesPostInstagram(urlPost) {
+function extraerMediaDeItemIg(item) {
+    if (!item || typeof item !== 'object') return null;
+
+    const caption =
+        item?.caption?.text ||
+        item?.edge_media_to_caption?.edges?.[0]?.node?.text ||
+        '';
+
+    if (Array.isArray(item.carousel_media) && item.carousel_media.length > 0) {
+        const urls = item.carousel_media
+            .map((slide) => extraerMejorCandidatoIg(slide) || slide?.display_url)
+            .filter(Boolean);
+        if (urls.length > 0) {
+            return { imagenes: [...new Set(urls)], caption };
+        }
+    }
+
+    if (Array.isArray(item?.edge_sidecar_to_children?.edges) && item.edge_sidecar_to_children.edges.length > 0) {
+        const urls = item.edge_sidecar_to_children.edges
+            .map((e) => e?.node?.display_url)
+            .filter(Boolean);
+        if (urls.length > 0) {
+            return { imagenes: [...new Set(urls)], caption };
+        }
+    }
+
+    const unica = extraerMejorCandidatoIg(item) || item.display_url;
+    if (unica) {
+        return { imagenes: [unica], caption };
+    }
+
+    return null;
+}
+
+function buscarItemMediaEnJsonIg(nodo, shortcodeObjetivo, visitados = new Set()) {
+    if (!nodo || typeof nodo !== 'object') return null;
+    if (visitados.has(nodo)) return null;
+    visitados.add(nodo);
+
+    if (
+        (Array.isArray(nodo.carousel_media) && nodo.carousel_media.length > 0) ||
+        (nodo.image_versions2?.candidates && (!shortcodeObjetivo || nodo.code === shortcodeObjetivo))
+    ) {
+        const extraido = extraerMediaDeItemIg(nodo);
+        if (extraido) return extraido;
+    }
+
+    if (Array.isArray(nodo)) {
+        for (const el of nodo) {
+            const hallado = buscarItemMediaEnJsonIg(el, shortcodeObjetivo, visitados);
+            if (hallado) return hallado;
+        }
+        return null;
+    }
+
+    for (const val of Object.values(nodo)) {
+        if (val && typeof val === 'object') {
+            const hallado = buscarItemMediaEnJsonIg(val, shortcodeObjetivo, visitados);
+            if (hallado) return hallado;
+        }
+    }
+
+    return null;
+}
+
+async function obtenerImagenesPostInstagram(shortcode, urlPost) {
     const cookieHeader = await construirHeaderCookie('ig', ['instagram.com']);
-    const headers = {
+    const csrfToken = await extraerValorCookie('ig', 'csrftoken', ['instagram.com']);
+    const mediaId = shortcodeToMediaId(shortcode);
+
+    const headersBase = {
         'User-Agent':
             'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
         'Accept-Language': 'es-ES,es;q=0.9,en;q=0.8',
+        Referer: `https://www.instagram.com/p/${shortcode}/`,
         ...(cookieHeader ? { Cookie: cookieHeader } : {})
     };
 
-    // 1. Intentar endpoint JSON web (?__a=1&__d=dis)
-    try {
-        const cleanUrl = urlPost.split('?')[0].replace(/\/?$/, '/');
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 15_000);
+    // 1. Endpoint privado web /api/v1/media/{mediaId}/info/ usando cookies y csrftoken
+    if (mediaId) {
+        try {
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), 15_000);
 
-        const resJson = await fetch(`${cleanUrl}?__a=1&__d=dis`, {
-            signal: controller.signal,
-            headers: {
-                ...headers,
-                Accept: 'application/json',
-                'X-IG-App-ID': '936619743392459',
-                'X-Requested-With': 'XMLHttpRequest'
-            }
-        });
-        clearTimeout(timer);
-
-        if (resJson.ok) {
-            const data = await resJson.json();
-            const item = data?.items?.[0] || data?.graphql?.shortcode_media;
-
-            if (item) {
-                const caption =
-                    item?.caption?.text ||
-                    item?.edge_media_to_caption?.edges?.[0]?.node?.text ||
-                    '';
-
-                if (Array.isArray(item.carousel_media) && item.carousel_media.length > 0) {
-                    const urls = item.carousel_media
-                        .map(extraerMejorCandidatoIg)
-                        .filter(Boolean);
-                    if (urls.length > 0) {
-                        return { imagenes: urls, caption };
-                    }
+            const resApi = await fetch(`https://www.instagram.com/api/v1/media/${mediaId}/info/`, {
+                signal: controller.signal,
+                headers: {
+                    ...headersBase,
+                    Accept: 'application/json',
+                    'X-IG-App-ID': '936619743392459',
+                    'X-Requested-With': 'XMLHttpRequest',
+                    ...(csrfToken ? { 'X-CSRFToken': csrfToken } : {})
                 }
+            });
+            clearTimeout(timer);
 
-                if (Array.isArray(item?.edge_sidecar_to_children?.edges)) {
-                    const urls = item.edge_sidecar_to_children.edges
-                        .map((e) => e?.node?.display_url)
-                        .filter(Boolean);
-                    if (urls.length > 0) {
-                        return { imagenes: urls, caption };
-                    }
-                }
-
-                const unica = extraerMejorCandidatoIg(item) || item.display_url;
-                if (unica) {
-                    return { imagenes: [unica], caption };
+            if (resApi.ok) {
+                const json = await resApi.json();
+                const item = json?.items?.[0];
+                const extraido = extraerMediaDeItemIg(item);
+                if (extraido) {
+                    return extraido;
                 }
             }
+        } catch {
+            // Continuar con respaldo HTML
         }
-    } catch {
-        // Probar respaldo HTML
     }
 
-    // 2. Respaldo: extraer URLs de alta resolución o meta og:image desde el HTML autenticado
+    // 2. Respaldo HTML: parsear bloques <script type="application/json" ... data-sjs>
     try {
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 15_000);
+        const timer = setTimeout(() => controller.abort(), 18_000);
 
         const resHtml = await fetch(urlPost, {
             signal: controller.signal,
-            headers
+            redirect: 'follow',
+            headers: {
+                ...headersBase,
+                Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
+            }
         });
         clearTimeout(timer);
 
         if (!resHtml.ok) return null;
         const html = await resHtml.text();
 
-        const matches = [...html.matchAll(/"display_url":"(https:[^"]+)"/g)].map((m) =>
-            m[1].replace(/\\u0026/g, '&').replace(/\\\//g, '/')
-        );
+        const scriptRegex = /<script[^>]+type=["']application\/json["'][^>]*>([\s\S]*?)<\/script>/gi;
+        let match;
+        while ((match = scriptRegex.exec(html)) !== null) {
+            const contenido = match[1]?.trim();
+            if (!contenido || !contenido.includes('image_versions2')) continue;
 
-        const unicas = [...new Set(matches)];
-        if (unicas.length > 0) {
-            return { imagenes: unicas, caption: '' };
+            try {
+                const parsed = JSON.parse(contenido);
+                const hallado = buscarItemMediaEnJsonIg(parsed, shortcode);
+                if (hallado) {
+                    return hallado;
+                }
+            } catch {
+                // Ignorar bloque JSON no válido
+            }
         }
 
+        // 3. Último recurso: og:image (si no es el logo genérico de Instagram)
         const ogMatch = html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i);
-        if (ogMatch?.[1]) {
-            const limpia = ogMatch[1].replace(/&amp;/g, '&');
-            return { imagenes: [limpia], caption: '' };
+        if (ogMatch?.[1] && !ogMatch[1].includes('static.cdninstagram.com')) {
+            return {
+                imagenes: [ogMatch[1].replace(/&amp;/g, '&')],
+                caption: ''
+            };
         }
     } catch {
         // Ignorar
@@ -194,7 +269,7 @@ export const igCmd = {
             return;
         }
 
-        const { url } = infoUrl;
+        const { url, shortcode } = infoUrl;
         const idArchivo = `ig_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
         const plantillaSalida = path.join(TEMP_DIR, `${idArchivo}.%(ext)s`);
 
@@ -225,9 +300,8 @@ export const igCmd = {
                     );
                     infoRaw = resMeta.stdout || '';
                 } catch (errMeta) {
-                    // Si es una publicación de fotos o carrusel sin video, extraer imágenes
                     if (esErrorSinVideoIg(errMeta)) {
-                        const packFotos = await obtenerImagenesPostInstagram(url);
+                        const packFotos = await obtenerImagenesPostInstagram(shortcode, url);
                         if (packFotos && packFotos.imagenes.length > 0) {
                             const seleccion = packFotos.imagenes.slice(0, MAX_IMAGES);
                             const descargadas = [];
